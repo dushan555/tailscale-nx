@@ -18,7 +18,7 @@ namespace ams::status {
     // Once the runtime exists. Starts paused if the user left it paused.
     // `connect_notice`: a 5 s toast with our address on the first connection
     // after boot (unless the overlay turned it off).
-    void Initialize(::tsnx::Runtime &rt, u32 flags, bool connect_notice, bool exit_allow_lan);
+    void Initialize(::tsnx::Runtime &rt, u32 flags, bool connect_notice, bool exit_allow_lan, const char *exit_selector);
 
     // A newer release (version without the "v") is out: a toast saying so.
     void AnnounceUpdate(const char *latest);
@@ -39,12 +39,22 @@ namespace ams::status {
     // The engine's recently used peers (engine thread, every round): n is
     // how many are active, of which up to TSNX_CTL_MAX_PEERS are in peers.
     void SetActivePeers(const TsnxActivePeer *peers, size_t n);
+    // Exit-node candidates (engine thread, every round).
+    void SetExitNodes(const TsnxExitNode *nodes, size_t n);
 
     TsnxCtlStatus Get();
     size_t GetLoginUrl(char *out, size_t cap);
     size_t GetLastError(char *out, size_t cap);
     // Up to max of them into out; returns how many are active.
     size_t GetActivePeers(TsnxCtlPeer *out, size_t max);
+    // Up to max of them into out; returns how many there are (see tsnx_ctl.h
+    // for the chosen-but-not-routing entry).
+    size_t GetExitNodes(TsnxCtlExitNode *out, size_t max);
+    // The overlay chose an exit node (empty: off). The engine loop applies
+    // and persists it; false if the selector is unusable.
+    bool RequestExitNode(const char *selector);
+    // Engine loop: a pending choice into out (64 bytes), if any.
+    bool TakeExitNodeRequest(char *out, size_t cap);
 
     // A Taildrop transfer ended: a short toast either way.
     void AnnounceFile(bool saved, const char *name, u64 bytes, const char *from, const char *why);

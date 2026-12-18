@@ -15,12 +15,21 @@
 //          smaller): the peers sent to in the last 45 s, most recent first,
 //          and how each is reached. The count is how many are active, which
 //          can be more than were written.
+//   cmd 6  GetExitNodes(out buffer)   -> u32 count (version 4+). Fills the
+//          buffer with up to TSNX_CTL_MAX_EXIT_NODES TsnxCtlExitNode: peers
+//          offering an exit node. selected=1 is routing now; selected=2 is
+//          the chosen peer while it isn't (offline, or not approved yet),
+//          appended even if it offers no exit node right now.
+//   cmd 7  SetExitNode(in buffer)     -> u32 ok (version 4+). The buffer is
+//          the peer's name or tailnet address, NUL-terminated; empty turns
+//          the exit node off. Persisted to config.ini. ok=0: bad selector.
 #pragma once
 #include <stdint.h>
 
 #define TSNX_CTL_SERVICE "tsnx:ctl"
-#define TSNX_CTL_VERSION 3
+#define TSNX_CTL_VERSION 4
 #define TSNX_CTL_MAX_PEERS 32
+#define TSNX_CTL_MAX_EXIT_NODES 32
 // Free system memory below this is a warning: the next module to start
 // (Nintendo's included) can fail to, and the console crashes (2001-0132).
 #define TSNX_CTL_LOW_SYSTEM_FREE_KB 512
@@ -47,6 +56,7 @@ enum {
     TSNX_CTL_FLAG_MAGICDNS = 2,  // tailnet names in Atmosphere's hosts file
     TSNX_CTL_FLAG_DIRECT = 4,    // an active peer is reached directly (before version 3: any peer, ever)
     TSNX_CTL_FLAG_OFFLINE = 8,   // the console has no internet connection
+    TSNX_CTL_FLAG_EXIT_NODE = 16,  // internet traffic goes through an exit node (version 4+)
 };
 
 typedef struct {
@@ -74,7 +84,15 @@ typedef struct {
     uint32_t relay_region;  // when relayed: the DERP region id (0: unknown)
 } TsnxCtlPeer;
 
+typedef struct {
+    char name[32];       // first label of its name, NUL-terminated
+    uint8_t ipv4[4];     // its tailnet address, 0.0.0.0 if none
+    uint8_t selected;    // 1: routing through it; 2: chosen, not routing; 0: no
+    uint8_t reserved[3];
+} TsnxCtlExitNode;
+
 #ifdef __cplusplus
 static_assert(sizeof(TsnxCtlStatus) == 64, "TsnxCtlStatus layout");
 static_assert(sizeof(TsnxCtlPeer) == 40, "TsnxCtlPeer layout");
+static_assert(sizeof(TsnxCtlExitNode) == 40, "TsnxCtlExitNode layout");
 #endif

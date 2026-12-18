@@ -49,6 +49,8 @@ namespace {
             char last_error[192] = {};
             TsnxCtlPeer peers[TSNX_CTL_MAX_PEERS] = {};
             u32 peer_count = 0;  // active, which can be more than fit in peers
+            TsnxCtlExitNode exit_nodes[TSNX_CTL_MAX_EXIT_NODES] = {};
+            u32 exit_count = 0;
         };
 
         Thread g_thread;
@@ -61,6 +63,8 @@ namespace {
         std::atomic<int> g_set_paused{-1};         // a SetPaused to send (0 or 1)
         std::atomic<bool> g_pause_pending{false};  // until a status after it is in
         std::atomic<bool> g_stop{false};           // a Stop to send
+        char g_exit_sel[64] = {};                  // a SetExitNode to send (empty: off)
+        std::atomic<bool> g_exit_pending{false};   // g_exit_sel is waiting to go
         std::atomic<bool> g_stop_done{false};
         Result g_stop_rc = 0;
         u32 g_stop_code = 0;
@@ -112,6 +116,14 @@ namespace {
                 });
                 s.peer_count = R_SUCCEEDED(rc) ? n : 0;
             }
+            if (s.status_ok && s.status.version >= 4) {
+                u32 n = 0;
+                const Result rc = Call([&] {
+                    return serviceDispatchOut(&g_session, 6, n, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
+                                              .buffers = {{s.exit_nodes, sizeof s.exit_nodes}});
+                });
+                s.exit_count = R_SUCCEEDED(rc) ? n : 0;
+            }
             s.have = g_open;
             s.valid = true;
             mutexLock(&g_mutex);
@@ -141,6 +153,15 @@ namespace {
                     g_stop_code = out.code;
                     g_stop = false;
                     g_stop_done = true;
+                }
+                if (g_open && g_exit_pending.exchange(false)) {
+                    char sel[sizeof g_exit_sel];
+                    std::snprintf(sel, sizeof sel, "%s", g_exit_sel);
+                    u32 ok = 0;
+                    Call([&] {
+                        return serviceDispatchInOut(&g_session, 7, ok, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In},
+                                                    .buffers = {{sel, std::strlen(sel)}});
+                    });
                 }
                 const int paused = g_set_paused.exchange(-1);
                 if (g_open && paused >= 0) {
@@ -449,12 +470,21 @@ namespace {
     u32 g_peer_count = 0;  // active; the first (up to TSNX_CTL_MAX_PEERS) are in g_peers
     u32 g_peers_shown = 0;  // how many are in g_peers, most recently used first
     u8 g_by_name[TSNX_CTL_MAX_PEERS] = {};  // g_peers indices in name order
+    TsnxCtlExitNode g_exit_nodes[TSNX_CTL_MAX_EXIT_NODES] = {};
+    u32 g_exit_shown = 0;
 
     // The login link as a QR code (encoded once per link).
     uint8_t g_qr[qrcodegen_BUFFER_LEN_MAX];
     uint8_t g_qr_tmp[qrcodegen_BUFFER_LEN_MAX];
     char g_qr_for[256] = {};
     bool g_qr_ok = false;
+
+    void CtlSetExitNode(const char *selector) {
+        if (!g_have_ctl || g_phase != Phase::Idle || g_status.version < 4) return;
+        std::snprintf(ctl::g_exit_sel, sizeof ctl::g_exit_sel, "%s", selector);
+        ctl::g_exit_pending = true;
+        ctl::Wake();
+    }
 
     void CtlSetPaused(bool paused) {
         if (!g_have_ctl || g_phase != Phase::Idle) return;
@@ -476,6 +506,8 @@ namespace {
         for (u32 i = 0; i < g_peers_shown; i++) g_by_name[i] = static_cast<u8>(i);
         // Listed by name, so rows stay put as traffic moves between peers.
         std::sort(g_by_name, g_by_name + g_peers_shown, [](u8 a, u8 b) { return std::strcmp(g_peers[a].name, g_peers[b].name) < 0; });
+        std::memcpy(g_exit_nodes, s.exit_nodes, sizeof g_exit_nodes);
+        g_exit_shown = std::min<u32>(s.exit_count, TSNX_CTL_MAX_EXIT_NODES);
         std::snprintf(g_login_url, sizeof g_login_url, "%s", s.login_url);
         std::snprintf(g_last_error, sizeof g_last_error, "%s", s.last_error);
         if (std::strcmp(g_login_url, g_qr_for) != 0) {
@@ -972,6 +1004,68 @@ namespace {
             u32 m_frames = 0;
     };
 
+    // The Exit node page: Off, then every peer offering one. Rows are
+    // rebuilt each refresh (ListItems can't safely come and go under focus,
+    // so the page is a fresh list per open and values update in place).
+    class ExitGui : public tsl::Gui {
+        public:
+            tsl::elm::Element *createUI() override {
+                Refresh();
+                auto *frame = new tsl::elm::OverlayFrame("Tailscale", "Exit node");
+                auto *list = new tsl::elm::List();
+                if (!g_status_ok || g_status.version < 4) {
+                    list->addItem(new tsl::elm::ListItem("Update tailscale-nx", "too old"));
+                    frame->setContent(list);
+                    return frame;
+                }
+                const bool any_selected = Selected() != nullptr;
+                auto *off = new tsl::elm::ListItem("Off", any_selected ? "" : "selected");
+                off->setClickListener([](u64 keys) {
+                    if (!(keys & HidNpadButton_A)) return false;
+                    CtlSetExitNode("");
+                    tsl::goBack();
+                    return true;
+                });
+                list->addItem(off);
+                if (g_exit_shown == 0) {
+                    list->addItem(new tsl::elm::ListItem("No exit nodes available", ""));
+                }
+                for (u32 i = 0; i < g_exit_shown; i++) {
+                    const TsnxCtlExitNode &e = g_exit_nodes[i];
+                    char ip[24] = {};
+                    if (e.ipv4[0] || e.ipv4[1] || e.ipv4[2] || e.ipv4[3])
+                        std::snprintf(ip, sizeof ip, "%u.%u.%u.%u", e.ipv4[0], e.ipv4[1], e.ipv4[2], e.ipv4[3]);
+                    const char *value = e.selected == 1 ? "in use" : e.selected == 2 ? "waiting" : ip;
+                    auto *item = new tsl::elm::ListItem(e.name, value);
+                    const std::string name = e.name;
+                    item->setClickListener([name](u64 keys) {
+                        if (!(keys & HidNpadButton_A)) return false;
+                        CtlSetExitNode(name.c_str());
+                        tsl::goBack();
+                        return true;
+                    });
+                    list->addItem(item);
+                }
+                frame->setContent(list);
+                return frame;
+            }
+
+            void update() override {
+                if (++m_frames % 30 != 0) return;
+                Poll();
+                Refresh();
+            }
+
+            static const TsnxCtlExitNode *Selected() {
+                for (u32 i = 0; i < g_exit_shown; i++)
+                    if (g_exit_nodes[i].selected) return &g_exit_nodes[i];
+                return nullptr;
+            }
+
+        private:
+            u32 m_frames = 0;
+    };
+
     class MainGui : public tsl::Gui {
         public:
             tsl::elm::Element *createUI() override {
@@ -996,6 +1090,15 @@ namespace {
                     return true;
                 });
                 list->addItem(m_peers);
+
+                // Internet through a peer (or direct).
+                m_exit = new tsl::elm::ListItem("Exit node", ExitValue());
+                m_exit->setClickListener([](u64 keys) {
+                    if (!(keys & HidNpadButton_A)) return false;
+                    tsl::changeTo<ExitGui>();
+                    return true;
+                });
+                list->addItem(m_exit);
 
                 // Stop or start the sysmodule itself (not its boot setting).
                 m_power = new tsl::elm::ListItem(PowerLabel());
@@ -1044,6 +1147,13 @@ namespace {
                         m_peers_value = value;
                     }
                 }
+                if (m_exit) {
+                    const std::string value = ExitValue();
+                    if (value != m_exit_value) {
+                        m_exit->setValue(value);
+                        m_exit_value = value;
+                    }
+                }
                 if (m_power) {
                     const char *label = PowerLabel();
                     if (label != m_power_label) {
@@ -1055,6 +1165,13 @@ namespace {
 
         private:
             enum class Action { None, Stop, Start, TurnBackOn };
+
+            static std::string ExitValue() {
+                if (!g_status_ok || g_status.version < 4) return "";
+                if (const TsnxCtlExitNode *e = ExitGui::Selected())
+                    return std::string(e->name) + (e->selected == 2 ? " (waiting)" : "");
+                return "Off";
+            }
 
             static std::string PeersValue() {
                 if (!g_status_ok || g_status.state != TSNX_CTL_CONNECTED || g_status.version < 3) return "";
@@ -1082,6 +1199,8 @@ namespace {
             tsl::elm::ToggleListItem *m_toggle = nullptr;
             tsl::elm::ListItem *m_peers = nullptr;
             std::string m_peers_value;
+            tsl::elm::ListItem *m_exit = nullptr;
+            std::string m_exit_value;
             tsl::elm::ListItem *m_power = nullptr;
             const char *m_power_label = nullptr;
             u32 m_frames = 0;

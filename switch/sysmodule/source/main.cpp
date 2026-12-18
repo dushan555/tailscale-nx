@@ -380,6 +380,33 @@ namespace ams {
             }
         }
 
+        // Rewrites config.ini's exit_node= line (the overlay's choice),
+        // keeping every other line. Static buffers: engine thread, and the
+        // file is a few hundred bytes (LoadConfig reads the same 2 KB).
+        bool PersistExitNode(const char *selector) {
+            static char in[2_KB];
+            static char out[2_KB + 128];
+            const s64 got = ReadWholeFile(ConfigPath, in, sizeof in);
+            if (got < 0) in[0] = 0;  // no config yet: start one
+            size_t n = 0;
+            for (const char *line = in; *line;) {
+                const char *end = std::strchr(line, '\n');
+                const size_t len = end ? static_cast<size_t>(end - line) + 1 : std::strlen(line);
+                const bool is_exit = std::strncmp(line, "exit_node=", 10) == 0;
+                if (!is_exit && n + len < sizeof out) {
+                    std::memcpy(out + n, line, len);
+                    n += len;
+                }
+                line += len;
+            }
+            if (n && out[n - 1] != '\n') out[n++] = '\n';
+            if (selector[0]) n += util::SNPrintf(out + n, sizeof out - n, "exit_node=%s\n", selector);
+            out[n] = 0;
+            // Delete-then-write (WriteWholeFile): Horizon rename can't
+            // overwrite, and a torn config only loses settings, not keys.
+            return WriteWholeFile(ConfigPath, out, n);
+        }
+
         // ---- node keys (same format as the app: machine=/node=/disco= hex) --
 
         int HexNibble(char ch) {
@@ -1239,7 +1266,7 @@ namespace ams {
         // Status for the overlay (and the user's pause switch, applied before
         // the engine loop's first round), then its control service.
         status::Initialize(*rt, (mitm ? TSNX_CTL_FLAG_MITM : 0) | (magicdns ? TSNX_CTL_FLAG_MAGICDNS : 0),
-                           std::strcmp(cfg.connect_notice, "off") != 0, exit_allow_lan);
+                           std::strcmp(cfg.connect_notice, "off") != 0, exit_allow_lan, cfg.exit_node);
         ctl::Start(StopForOverlay);
 
         // Engine loop on this thread; housekeeping between rounds. Re-detect
@@ -1277,6 +1304,14 @@ namespace ams {
             status::EngineRan(now);
             TsnxActivePeer active[TSNX_CTL_MAX_PEERS];
             status::SetActivePeers(active, tsnx_engine_active_peers(engine, active, TSNX_CTL_MAX_PEERS));
+            static TsnxExitNode exit_nodes[TSNX_CTL_MAX_EXIT_NODES];  // static, not stack
+            status::SetExitNodes(exit_nodes, tsnx_engine_exit_nodes(engine, exit_nodes, TSNX_CTL_MAX_EXIT_NODES));
+            char exit_sel[64];
+            if (status::TakeExitNodeRequest(exit_sel, sizeof exit_sel)) {
+                rt->SetExitNode(exit_sel);
+                const bool saved = PersistExitNode(exit_sel);
+                Log("exit node: %s (config.ini %s)", exit_sel[0] ? exit_sel : "off", saved ? "updated" : "NOT updated");
+            }
             // Whole-heap use (Rust, C++, C), sampled every round; the Rust
             // peak below is exact.
             const size_t heap_free = init::GetAllocator()->GetTotalFreeSize();

@@ -36,6 +36,12 @@ namespace ams::status {
         constinit TsnxCtlPeer g_peers[TSNX_CTL_MAX_PEERS] = {};
         constinit size_t g_peer_count = 0;  // in g_peers
         constinit size_t g_peer_total = 0;  // active, including any that didn't fit
+        constinit TsnxCtlExitNode g_exit_nodes[TSNX_CTL_MAX_EXIT_NODES] = {};
+        constinit size_t g_exit_count = 0;  // in g_exit_nodes
+        constinit size_t g_exit_total = 0;  // offering, including any that didn't fit
+        constinit char g_exit_selector[64] = {};  // chosen peer (config.ini), empty: off
+        constinit char g_exit_pending[64] = {};
+        constinit bool g_exit_pending_set = false;
         constinit std::atomic<bool> g_paused = false;
         constinit bool g_connect_notice = true;   // config.ini connect_notice
         constinit bool g_exit_allow_lan = true;   // config.ini exit_node_allow_lan
@@ -187,11 +193,12 @@ namespace ams::status {
 
     }
 
-    void Initialize(::tsnx::Runtime &rt, u32 flags, bool connect_notice, bool exit_allow_lan) {
+    void Initialize(::tsnx::Runtime &rt, u32 flags, bool connect_notice, bool exit_allow_lan, const char *exit_selector) {
         std::scoped_lock lk(g_mutex);
         g_runtime = std::addressof(rt);
         g_connect_notice = connect_notice;
         g_exit_allow_lan = exit_allow_lan;
+        util::SNPrintf(g_exit_selector, sizeof g_exit_selector, "%s", exit_selector ? exit_selector : "");
         g_status.version = TSNX_CTL_VERSION;
         g_status.flags = flags;
         // A stale prompt from an earlier run: the engine reissues it if needed.
@@ -381,6 +388,72 @@ namespace ams::status {
         std::scoped_lock lk(g_mutex);
         std::memcpy(out, g_peers, std::min(g_peer_count, max) * sizeof *out);
         return g_peer_total;
+    }
+
+    void SetExitNodes(const TsnxExitNode *nodes, size_t n) {
+        std::scoped_lock lk(g_mutex);
+        g_exit_total = n;
+        g_exit_count = std::min(n, static_cast<size_t>(TSNX_CTL_MAX_EXIT_NODES));
+        bool routing = false;
+        for (size_t i = 0; i < g_exit_count; i++) {
+            TsnxCtlExitNode &e = g_exit_nodes[i];
+            e = {};
+            std::memcpy(e.name, nodes[i].name, sizeof e.name);
+            e.name[sizeof e.name - 1] = 0;
+            std::memcpy(e.ipv4, nodes[i].ipv4, sizeof e.ipv4);
+            e.selected = nodes[i].selected ? 1 : 0;
+            routing |= e.selected == 1;
+        }
+        if (routing) g_status.flags |= TSNX_CTL_FLAG_EXIT_NODE;
+        else g_status.flags &= ~static_cast<u32>(TSNX_CTL_FLAG_EXIT_NODE);
+    }
+
+    size_t GetExitNodes(TsnxCtlExitNode *out, size_t max) {
+        std::scoped_lock lk(g_mutex);
+        size_t n = std::min(g_exit_count, max);
+        std::memcpy(out, g_exit_nodes, n * sizeof *out);
+        size_t total = g_exit_total;
+        // Chosen but not routing (offline / not approved): say so, so the
+        // overlay can show the choice instead of "Off".
+        bool routing = false;
+        for (size_t i = 0; i < g_exit_count; i++) routing |= g_exit_nodes[i].selected == 1;
+        if (g_exit_selector[0] && !routing) {
+            bool listed = false;
+            for (size_t i = 0; i < n; i++) {
+                if (std::strcmp(out[i].name, g_exit_selector) == 0) { out[i].selected = 2; listed = true; }
+            }
+            if (!listed && n < max) {
+                TsnxCtlExitNode &e = out[n++];
+                e = {};
+                util::SNPrintf(e.name, sizeof e.name, "%s", g_exit_selector);
+                e.selected = 2;
+                total = std::max(total, n);
+            }
+        }
+        return total;
+    }
+
+    bool RequestExitNode(const char *selector) {
+        if (!selector) selector = "";
+        const size_t len = std::strlen(selector);
+        if (len >= sizeof g_exit_selector) return false;
+        for (size_t i = 0; i < len; i++) {
+            const char c = selector[i];
+            if (c < 0x21 || c > 0x7e || c == '#' || c == '=') return false;  // config.ini-safe
+        }
+        std::scoped_lock lk(g_mutex);
+        util::SNPrintf(g_exit_selector, sizeof g_exit_selector, "%s", selector);
+        util::SNPrintf(g_exit_pending, sizeof g_exit_pending, "%s", selector);
+        g_exit_pending_set = true;
+        return true;
+    }
+
+    bool TakeExitNodeRequest(char *out, size_t cap) {
+        std::scoped_lock lk(g_mutex);
+        if (!g_exit_pending_set) return false;
+        g_exit_pending_set = false;
+        util::SNPrintf(out, cap, "%s", g_exit_pending);
+        return true;
     }
 
     bool IsPaused() {
