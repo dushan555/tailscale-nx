@@ -158,8 +158,9 @@ namespace {
                     char sel[sizeof g_exit_sel];
                     std::snprintf(sel, sizeof sel, "%s", g_exit_sel);
                     u32 ok = 0;
+                    const u32 dummy = 0;
                     Call([&] {
-                        return serviceDispatchInOut(&g_session, 7, ok, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In},
+                        return serviceDispatchInOut(&g_session, 7, dummy, ok, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In},
                                                     .buffers = {{sel, std::strlen(sel)}});
                     });
                 }
