@@ -171,8 +171,11 @@ so lower it to 20.
   listing in `mitm_titles`, see the
   [setup guide](docs/SETUP.md#home-screen-forwarders)). Games and Nintendo's
   apps don't use the tailnet.
-- **No exit nodes:** only tailnet addresses and your tailnet's subnet routes
-  go through Tailscale.
+- **Exit nodes are optional:** pick one in the overlay (or set `exit_node=`
+  in `config.ini`) and homebrew's internet traffic goes through that device;
+  your LAN stays direct, and pausing Tailscale restores direct internet.
+  DNS still resolves locally, so the exit node's DNS/domain rules don't see
+  names, only addresses.
 - **No Tailscale SSH**, and Taildrop only receives (the Switch can't send
   files).
 - The Switch connects to the internet over **IPv4 only** (tailnet IPv6

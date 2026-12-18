@@ -8,6 +8,7 @@
 #include "memory.hpp"
 #include "runtime.hpp"
 #include "status.hpp"
+#include "vsock.hpp"
 
 namespace ams::status {
 
@@ -37,6 +38,7 @@ namespace ams::status {
         constinit size_t g_peer_total = 0;  // active, including any that didn't fit
         constinit std::atomic<bool> g_paused = false;
         constinit bool g_connect_notice = true;   // config.ini connect_notice
+        constinit bool g_exit_allow_lan = true;   // config.ini exit_node_allow_lan
         constinit bool g_announced_connected = false;  // once per boot
         // When the control server's map stream went away, 0 while it's up:
         // "Connected" turns into "Reconnecting" after ReconnectingAfterNs.
@@ -185,10 +187,11 @@ namespace ams::status {
 
     }
 
-    void Initialize(::tsnx::Runtime &rt, u32 flags, bool connect_notice) {
+    void Initialize(::tsnx::Runtime &rt, u32 flags, bool connect_notice, bool exit_allow_lan) {
         std::scoped_lock lk(g_mutex);
         g_runtime = std::addressof(rt);
         g_connect_notice = connect_notice;
+        g_exit_allow_lan = exit_allow_lan;
         g_status.version = TSNX_CTL_VERSION;
         g_status.flags = flags;
         // A stale prompt from an earlier run: the engine reissues it if needed.
@@ -197,6 +200,8 @@ namespace ams::status {
             g_paused = true;
             g_status.state = TSNX_CTL_PAUSED;
             rt.StartSuspended(::tsnx::Runtime::kPaused);
+            // Paused: internet goes direct again, not through the exit node.
+            ::tsnx::VSock::SetExitCapture(false, g_exit_allow_lan);
             Log("status: paused (delete %s or use the overlay to resume)", PausedPath);
         }
     }
@@ -416,6 +421,9 @@ namespace ams::status {
         // fail at once anyway (bsd_mitm checks IsPaused), and the loop
         // closes or reopens the engine's own within a second.
         rt->RequestSuspended(::tsnx::Runtime::kPaused, paused);
+        bool allow_lan;
+        { std::scoped_lock lk(g_mutex); allow_lan = g_exit_allow_lan; }
+        ::tsnx::VSock::SetExitCapture(!paused, allow_lan);
         Log("status: Tailscale %s", paused ? "paused" : "resumed");
     }
 

@@ -14,7 +14,9 @@
 //                                    magicdns=on|off,
 //                                    overlay_budget_kb=<128..384>,
 //                                    connect_notice=on|off, taildrop=on|off,
-//                                    accept_routes=on|off, update_check=on|off)
+//                                    accept_routes=on|off, update_check=on|off,
+//                                    exit_node=<peer name or address>,
+//                                    exit_node_allow_lan=on|off)
 //   config/tailscale-nx/state        node keys, shared with the app
 //   config/tailscale-nx/disabled     kill switch: if present, exit at boot
 //   config/tailscale-nx/no-update-check  the overlay's update check switch (off)
@@ -340,6 +342,8 @@ namespace ams {
             char connect_notice[8] = "on";   // toast with our address when first connected
             char taildrop[8] = "on";         // receive files into sdmc:/Taildrop
             char accept_routes[8] = "on";    // use peers' subnet routes
+            char exit_node[64] = {};         // peer name/address: internet via it
+            char exit_node_allow_lan[8] = "on";  // LAN stays direct with an exit node
             char update_check[8] = "on";     // ask GitHub for a newer release at boot
         };
 
@@ -370,6 +374,8 @@ namespace ams {
                 set("connect_notice", c.connect_notice, sizeof c.connect_notice);
                 set("taildrop", c.taildrop, sizeof c.taildrop);
                 set("accept_routes", c.accept_routes, sizeof c.accept_routes);
+                set("exit_node", c.exit_node, sizeof c.exit_node);
+                set("exit_node_allow_lan", c.exit_node_allow_lan, sizeof c.exit_node_allow_lan);
                 set("update_check", c.update_check, sizeof c.update_check);
             }
         }
@@ -1156,13 +1162,22 @@ namespace ams {
                 static size_t logged = SIZE_MAX;
                 if (n != logged) {
                     logged = n;
-                    Log("subnet routes in use: %zu%s", n, n > ::tsnx::VSock::MaxRoutes ? " (only the first 64 are used)" : "");
+                    Log("routes in use: %zu%s", n, n > ::tsnx::VSock::MaxRoutes ? " (only the first 64 are used)" : "");
                 }
                 ::tsnx::VSock::SetRoutes(routes, std::min(n, ::tsnx::VSock::MaxRoutes));
             }
         }, engine);
         const bool accept_routes = std::strcmp(cfg.accept_routes, "off") != 0;
         tsnx_engine_set_accept_routes(engine, accept_routes);
+        // Exit node (config.ini or the overlay): internet destinations go
+        // through that peer; the LAN stays direct unless turned off here.
+        // Pausing turns capture off again (status::SetPaused).
+        const bool exit_allow_lan = std::strcmp(cfg.exit_node_allow_lan, "off") != 0;
+        ::tsnx::VSock::SetExitCapture(true, exit_allow_lan);
+        if (cfg.exit_node[0]) {
+            tsnx_engine_set_exit_node(engine, cfg.exit_node);
+            Log("exit node: %s (LAN %s)", cfg.exit_node, exit_allow_lan ? "direct" : "via exit node");
+        }
         const bool magicdns = std::strcmp(cfg.magicdns, "off") != 0;
         if (cfg.overlay_budget_kb[0]) {
             // Bounded by the sysmodule's heap (heap_size.h): the engine and
@@ -1224,7 +1239,7 @@ namespace ams {
         // Status for the overlay (and the user's pause switch, applied before
         // the engine loop's first round), then its control service.
         status::Initialize(*rt, (mitm ? TSNX_CTL_FLAG_MITM : 0) | (magicdns ? TSNX_CTL_FLAG_MAGICDNS : 0),
-                           std::strcmp(cfg.connect_notice, "off") != 0);
+                           std::strcmp(cfg.connect_notice, "off") != 0, exit_allow_lan);
         ctl::Start(StopForOverlay);
 
         // Engine loop on this thread; housekeeping between rounds. Re-detect

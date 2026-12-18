@@ -649,8 +649,8 @@ namespace ams::bsd_mitm {
 
             Result SendTo(sf::Out<s32> out_ret, sf::Out<s32> out_errno, s32 fd, s32 flags, const sf::InAutoSelectBuffer &buf, const sf::InAutoSelectBuffer &addr) {
                 const sockaddr *to = AddrIn(addr);
-                R_UNLESS(Virtual(fd) || (Known(fd) && ::tsnx::VSock::IsTailnet(to)), sm::mitm::ResultShouldForwardToSession());
-                if (status::IsPaused() && (to == nullptr || ::tsnx::VSock::IsTailnet(to))) R_RETURN(Reply(out_ret, out_errno, VResult{-1, WireENetUnreach}));
+                R_UNLESS(Virtual(fd) || (Known(fd) && ::tsnx::VSock::IsRoutedDst(to)), sm::mitm::ResultShouldForwardToSession());
+                if (status::IsPaused() && (to == nullptr || ::tsnx::VSock::IsTailnetAddr(to))) R_RETURN(Reply(out_ret, out_errno, VResult{-1, WireENetUnreach}));
                 R_RETURN(Reply(out_ret, out_errno, V()->SendTo(fd, buf.GetPointer(), buf.GetSize(), flags, to, to ? static_cast<socklen_t>(addr.GetSize()) : 0)));
             }
 
@@ -678,15 +678,16 @@ namespace ams::bsd_mitm {
 
             Result Connect(sf::Out<s32> out_ret, sf::Out<s32> out_errno, s32 fd, const sf::InAutoSelectBuffer &addr) {
                 const sockaddr *sa = AddrIn(addr);
-                const bool tailnet = ::tsnx::VSock::IsTailnet(sa);
-                R_UNLESS(Known(fd) && sa != nullptr && (tailnet || Virtual(fd)), sm::mitm::ResultShouldForwardToSession());
+                const bool tailnet = ::tsnx::VSock::IsTailnetAddr(sa);
+                const bool routed = ::tsnx::VSock::IsRoutedDst(sa);
+                R_UNLESS(Known(fd) && sa != nullptr && (routed || Virtual(fd)), sm::mitm::ResultShouldForwardToSession());
                 if (tailnet && status::IsPaused()) R_RETURN(Reply(out_ret, out_errno, VResult{-1, WireENetUnreach}));
                 const VResult r = V()->Connect(fd, sa, static_cast<socklen_t>(addr.GetSize()));
-                if (tailnet) {
+                if (routed) {
                     char dst[64];
                     FormatAddr(sa, dst, sizeof dst);
                     // A non-blocking connect reports in-progress (115), not failure.
-                    Log("bsd mitm: pid %lu fd %d connect to %s over the tailnet: %s (errno %d)", m_client_info.process_id.value, fd, dst,
+                    Log("bsd mitm: pid %lu fd %d connect to %s over Tailscale: %s (errno %d)", m_client_info.process_id.value, fd, dst,
                         r.ret >= 0 ? "ok" : r.err == 115 ? "in progress" : "failed", r.ret < 0 ? r.err : 0);
                 }
                 R_RETURN(Reply(out_ret, out_errno, r));
@@ -766,8 +767,8 @@ namespace ams::bsd_mitm {
                     if (sa->sa_family == AF_INET6 && m.name_len >= sizeof(sockaddr_in6)) return sa;
                     return nullptr;
                 };
-                R_UNLESS(Virtual(fd) || ::tsnx::VSock::IsTailnet(dest(msgs[0])), sm::mitm::ResultShouldForwardToSession());
-                if (status::IsPaused() && (dest(msgs[0]) == nullptr || ::tsnx::VSock::IsTailnet(dest(msgs[0])))) R_RETURN(Reply(out_ret, out_errno, VResult{-1, WireENetUnreach}));
+                R_UNLESS(Virtual(fd) || ::tsnx::VSock::IsRoutedDst(dest(msgs[0])), sm::mitm::ResultShouldForwardToSession());
+                if (status::IsPaused() && (dest(msgs[0]) == nullptr || ::tsnx::VSock::IsTailnetAddr(dest(msgs[0])))) R_RETURN(Reply(out_ret, out_errno, VResult{-1, WireENetUnreach}));
 
                 s32 sent = 0;
                 VResult last = VResult::Ok(0);

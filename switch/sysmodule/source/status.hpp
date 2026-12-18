@@ -18,7 +18,7 @@ namespace ams::status {
     // Once the runtime exists. Starts paused if the user left it paused.
     // `connect_notice`: a 5 s toast with our address on the first connection
     // after boot (unless the overlay turned it off).
-    void Initialize(::tsnx::Runtime &rt, u32 flags, bool connect_notice);
+    void Initialize(::tsnx::Runtime &rt, u32 flags, bool connect_notice, bool exit_allow_lan);
 
     // A newer release (version without the "v") is out: a toast saying so.
     void AnnounceUpdate(const char *latest);

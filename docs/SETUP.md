@@ -177,8 +177,23 @@ Tailscale. This is on by default (`accept_routes=off` turns it off).
 
 - When the Switch is itself on a network that a route covers (at home, for
   example), it reaches that network directly instead.
-- Exit nodes aren't supported: internet traffic never goes through
-  Tailscale.
+## Exit nodes
+
+Pick a device under **Exit node** in the overlay (or set `exit_node=` to its
+name or tailnet address in `config.ini`) and homebrew's internet traffic goes
+through it — for example a PC running Clash in TUN mode, so every homebrew
+app uses its rules without proxy settings of its own. The device must
+advertise itself as an exit node and be approved in the admin console.
+
+- Your own LAN stays direct (`exit_node_allow_lan=off` sends it through the
+  exit node too), so Moonlight and FTP at home keep their speed.
+- If the exit node is offline or not approved, internet traffic goes direct
+  instead of failing (the log says why).
+- Pausing Tailscale in the overlay restores direct internet at once.
+- DNS still resolves on the Switch: the exit node sees addresses, not names,
+  so fake-ip and domain rules there don't apply.
+- Everything goes through the Switch's userspace WireGuard, so expect
+  tailnet-like speeds (around 13 Mbit/s), not your full connection.
 
 ## Access rules
 
@@ -202,6 +217,8 @@ All settings are optional. They take effect after a restart.
 | `connect_notice` | `on` | `off` turns off the "Connected" toast at boot (as does the overlay switch) |
 | `taildrop` | `on` | `off` stops receiving files with [Taildrop](#taildrop) |
 | `accept_routes` | `on` | `off` ignores your tailnet's [subnet routes](#subnet-routes) |
+| `exit_node` | none | Peer name or tailnet address to use as [exit node](#exit-nodes); empty or `off` for none. The overlay writes this for you. |
+| `exit_node_allow_lan` | `on` | `off` sends LAN traffic through the exit node too |
 | `update_check` | `on` | `off` stops checking GitHub for a newer release at boot (as does the overlay switch) |
 | `mitm` | `homebrew` | Which programs can reach the tailnet: `homebrew`, `off`, or `homebrew,sys-ftpd` (see below) |
 | `mitm_titles` | none | Title IDs of home-screen forwarders that aren't found automatically, up to 16 (see below) |
