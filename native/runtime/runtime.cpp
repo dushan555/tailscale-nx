@@ -102,6 +102,7 @@ std::unique_ptr<Runtime> Runtime::Start(RuntimeConfig cfg, std::string *error) {
         return nullptr;
     }
     tsnx_engine_set_accept_routes(rt->engine_, c.accept_routes);
+    if (!c.exit_node.empty()) tsnx_engine_set_exit_node(rt->engine_, c.exit_node.c_str());
     Runtime *self = rt.get();
     rt->driver_ = tsnx_driver_new(
         rt->engine_,
@@ -112,7 +113,7 @@ std::unique_ptr<Runtime> Runtime::Start(RuntimeConfig cfg, std::string *error) {
                 tsnx_engine_node_key(r->engine_, node);
                 tsnx_state_set_node(r->cfg_.state_path.c_str(), node);
             }
-            if (ev->kind == TSNX_EVENT_PEERS && r->cfg_.accept_routes) {
+            if (ev->kind == TSNX_EVENT_PEERS) {
                 TsnxPrefix routes[VSock::MaxRoutes];
                 const size_t n = tsnx_engine_routes(r->engine_, routes, VSock::MaxRoutes);
                 VSock::SetRoutes(routes, std::min(n, VSock::MaxRoutes));
@@ -149,6 +150,16 @@ std::unique_ptr<Runtime> Runtime::Adopt(TsnxEngine *engine, TsnxDriver *driver, 
         return nullptr;
     }
     return rt;
+}
+
+void Runtime::SetExitNode(const std::string &selector) {
+    cfg_.exit_node = selector;
+    With([&](TsnxEngine *e) {
+        tsnx_engine_set_exit_node(e, selector.empty() ? nullptr : selector.c_str());
+        TsnxPrefix routes[VSock::MaxRoutes];
+        const size_t n = tsnx_engine_routes(e, routes, VSock::MaxRoutes);
+        VSock::SetRoutes(routes, std::min(n, VSock::MaxRoutes));
+    });
 }
 
 void Runtime::Run(const std::function<void(TsnxDriver *)> &on_tick, const std::function<void()> &after_tick) {

@@ -38,6 +38,11 @@ struct RuntimeConfig {
     // Use peers' subnet routes (the socket layer then sends them through
     // the engine).
     bool accept_routes = false;
+    // Exit node selector (peer name, tailnet address or StableID; empty =
+    // none). Internet traffic then goes through that peer.
+    std::string exit_node;
+    // Keep our own LAN direct while using an exit node.
+    bool exit_allow_lan = true;
     // Called on the engine thread with the lock held; must not call back in.
     std::function<void(const TsnxEvent &)> on_event;
 };
@@ -127,6 +132,10 @@ public:
     // Blocks until ready(engine) returns true or the deadline passes
     // (nullptr = no deadline). Returns ready()'s final value.
     bool WaitFor(const std::function<bool(TsnxEngine *)> &ready, const Clock::time_point *deadline);
+
+    // Changes the exit node at runtime (empty = none) and refreshes the
+    // capture layer's routes at once.
+    void SetExitNode(const std::string &selector);
 
     // Wakes all waiters (e.g. a socket was closed under them).
     void NotifyAll() { cv_.notify_all(); }

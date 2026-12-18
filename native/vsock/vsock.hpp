@@ -118,7 +118,20 @@ public:
     void SetEagerDualUdp(bool eager) { eager_dual_udp_ = eager; }
     // Tailnet addresses, plus subnet routes in use (SetRoutes) except ones
     // overlapping our own LAN: the local network is reached directly.
-    static bool IsTailnet(const sockaddr *addr);
+    // This is the bind-address question ("is this one of ours?"); default
+    // routes never make an address tailnet.
+    static bool IsTailnetAddr(const sockaddr *addr);
+    static bool IsTailnet(const sockaddr *addr) { return IsTailnetAddr(addr); }
+    // The destination question ("does traffic to this go through the
+    // tunnel?"): IsTailnetAddr, plus — when a default route is in use
+    // (exit node selected) and capture is on — every internet address
+    // except the exclusion list (LAN if allowed, loopback, link-local,
+    // multicast, broadcast), which stays direct.
+    static bool IsRoutedDst(const sockaddr *addr);
+    // Exit-node capture switch: off while paused, so internet traffic
+    // goes direct again instead of into a stopped tunnel. allow_lan
+    // keeps our own LAN direct (like --exit-node-allow-lan-access).
+    static void SetExitCapture(bool on, bool allow_lan);
     // The engine's subnet routes (tsnx_engine_routes), from its thread when
     // peers change. At most MaxRoutes are used.
     static constexpr size_t MaxRoutes = 64;

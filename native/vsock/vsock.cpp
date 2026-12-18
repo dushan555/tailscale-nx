@@ -95,6 +95,8 @@ TsnxPrefix g_routes[VSock::MaxRoutes];
 size_t g_num_routes = 0;
 uint32_t g_local_ipv4 = 0;
 unsigned g_local_len = 32;
+bool g_exit_capture = true;
+bool g_exit_allow_lan = true;
 
 // Whether the first `len` bits of a and b match.
 bool PrefixMatch(const uint8_t *a, const uint8_t *b, unsigned len) {
@@ -119,35 +121,107 @@ void VSock::SetLocalNet(uint32_t ip, unsigned len) {
     g_local_len = std::min(len, 32u);
 }
 
-bool VSock::IsTailnet(const sockaddr *addr) {
+void VSock::SetExitCapture(bool on, bool allow_lan) {
+    std::lock_guard<std::mutex> lock(g_routes_mu);
+    g_exit_capture = on;
+    g_exit_allow_lan = allow_lan;
+}
+
+namespace {
+
+// Parses addr into ip bytes + family (4/6); false for other families.
+bool AddrBytes(const sockaddr *addr, uint8_t ip[16], int *family) {
     if (!addr) return false;
-    uint8_t ip[16];
-    int family;
     if (addr->sa_family == AF_INET) {
-        const uint32_t v4 = ntohl(reinterpret_cast<const sockaddr_in *>(addr)->sin_addr.s_addr);
-        if ((v4 & 0xffc00000u) == 0x64400000u) return true;  // 100.64.0.0/10
         std::memcpy(ip, &reinterpret_cast<const sockaddr_in *>(addr)->sin_addr, 4);
-        family = 4;
-    } else if (addr->sa_family == AF_INET6) {
-        static const uint8_t prefix[6] = {0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0};  // fd7a:115c:a1e0::/48
+        *family = 4;
+        return true;
+    }
+    if (addr->sa_family == AF_INET6) {
         std::memcpy(ip, &reinterpret_cast<const sockaddr_in6 *>(addr)->sin6_addr, 16);
-        if (std::memcmp(ip, prefix, 6) == 0) return true;
-        family = 6;
-    } else {
+        *family = 6;
+        return true;
+    }
+    return false;
+}
+
+bool IsTailnetRange(const uint8_t ip[16], int family) {
+    if (family == 4) {
+        uint32_t v4;
+        std::memcpy(&v4, ip, 4);
+        return (ntohl(v4) & 0xffc00000u) == 0x64400000u;  // 100.64.0.0/10
+    }
+    static const uint8_t prefix[6] = {0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0};  // fd7a:115c:a1e0::/48
+    return std::memcmp(ip, prefix, 6) == 0;
+}
+
+// Destinations that never enter the tunnel, even with an exit node:
+// loopback, unspecified, link-local, multicast and broadcast have no
+// meaning on the far side, and capturing them breaks local discovery.
+bool NeverRouted(const uint8_t ip[16], int family) {
+    if (family == 4) {
+        if (ip[0] == 127 || ip[0] == 0) return true;                 // loopback, 0.0.0.0/8
+        if (ip[0] == 169 && ip[1] == 254) return true;               // link-local
+        if ((ip[0] & 0xf0) == 0xe0) return true;                     // multicast
+        if (ip[0] == 255 && ip[1] == 255 && ip[2] == 255 && ip[3] == 255) return true;
         return false;
     }
+    static const uint8_t loopback[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    static const uint8_t unspecified[16] = {};
+    if (std::memcmp(ip, loopback, 16) == 0 || std::memcmp(ip, unspecified, 16) == 0) return true;
+    if (ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80) return true;  // fe80::/10 link-local
+    if (ip[0] == 0xff) return true;                            // multicast
+    return false;
+}
+
+}  // namespace
+
+bool VSock::IsTailnetAddr(const sockaddr *addr) {
+    uint8_t ip[16];
+    int family;
+    if (!AddrBytes(addr, ip, &family)) return false;
+    if (IsTailnetRange(ip, family)) return true;
     std::lock_guard<std::mutex> lock(g_routes_mu);
     uint8_t local[4];
     const uint32_t local_be = htonl(g_local_ipv4);
     std::memcpy(local, &local_be, 4);
     for (size_t i = 0; i < g_num_routes; i++) {
         const TsnxPrefix &r = g_routes[i];
+        // Default routes are exit-node routes, not tailnet addresses:
+        // binding to a public address must stay a real bind.
+        if (r.len == 0) continue;
         if (r.family != family || r.len > (family == 4 ? 32 : 128) || !PrefixMatch(ip, r.ip, r.len)) continue;
         // Overlapping networks share their first min(len) bits.
         if (family == 4 && g_local_ipv4 && PrefixMatch(local, r.ip, std::min<unsigned>(r.len, g_local_len))) continue;
         return true;
     }
     return false;
+}
+
+bool VSock::IsRoutedDst(const sockaddr *addr) {
+    uint8_t ip[16];
+    int family;
+    if (!AddrBytes(addr, ip, &family)) return false;
+    if (NeverRouted(ip, family)) return false;
+    if (IsTailnetAddr(addr)) return true;
+    std::lock_guard<std::mutex> lock(g_routes_mu);
+    if (!g_exit_capture) return false;
+    bool has_default = false;
+    for (size_t i = 0; i < g_num_routes; i++) {
+        if (g_routes[i].family == family && g_routes[i].len == 0) has_default = true;
+    }
+    if (!has_default) return false;
+    // Our own LAN stays direct (Moonlight, local FTP, the router), like
+    // --exit-node-allow-lan-access. Note the subnet-route overlap rule in
+    // IsTailnetAddr would swallow a /0 whole; here the exclusion is by
+    // destination, not by route.
+    if (family == 4 && g_exit_allow_lan && g_local_ipv4) {
+        uint8_t local[4];
+        const uint32_t local_be = htonl(g_local_ipv4);
+        std::memcpy(local, &local_be, 4);
+        if (PrefixMatch(ip, local, g_local_len)) return false;
+    }
+    return true;
 }
 
 bool VSock::Get(int fd, VFd *out) {
@@ -284,7 +358,7 @@ Result VSock::Close(int fd) {
 
 Result VSock::Connect(int fd, const sockaddr *addr, socklen_t len) {
     VFd v;
-    if (!Get(fd, &v) || !IsTailnet(addr)) {
+    if (!Get(fd, &v) || !IsRoutedDst(addr)) {
         if (Get(fd, &v)) {
             v.real_used = true;
             Put(fd, v);
@@ -328,7 +402,7 @@ Result VSock::Connect(int fd, const sockaddr *addr, socklen_t len) {
 Result VSock::Bind(int fd, const sockaddr *addr, socklen_t len) {
     VFd v;
     if (!Get(fd, &v)) return real_.Bind(fd, addr, len);
-    if (IsTailnet(addr)) {
+    if (IsTailnetAddr(addr)) {
         // Binding to our tailnet address: the real stack doesn't have it.
         v.port = PortOf(addr);
         v.virtual_only = true;
@@ -457,7 +531,7 @@ Result VSock::SendTo(int fd, const void *buf, size_t len, int flags, const socka
     }
     TsnxAddr dst;
     if (to) {
-        if (!IsTailnet(to)) {
+        if (!IsRoutedDst(to)) {
             v.real_used = true;
             Put(fd, v);
             return real_.SendTo(fd, buf, len, flags, to, tolen);

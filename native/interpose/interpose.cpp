@@ -162,6 +162,8 @@ void Init() {
     cfg.taildrop_dir = Env("TSNX_TAILDROP_DIR");
     cfg.taildrop_port = static_cast<uint16_t>(atoi(Env("TSNX_TAILDROP_PORT", "41643").c_str()));
     cfg.accept_routes = Env("TSNX_ACCEPT_ROUTES") == "1";
+    cfg.exit_node = Env("TSNX_EXIT_NODE");
+    cfg.exit_allow_lan = Env("TSNX_EXIT_ALLOW_LAN", "1") != "0";
     static std::atomic<int> peers{0};
     bool log = Env("TSNX_LOG") == "1";
     cfg.on_event = [log](const TsnxEvent &ev) {
@@ -179,6 +181,7 @@ void Init() {
         delete st;
         return;
     }
+    tsnx::VSock::SetExitCapture(true, cfg.exit_allow_lan);
     st->vsock = std::make_unique<tsnx::VSock>(st->backend, *st->runtime);
     g_state = st;
     // TSNX_HEAP_LOG=<ms>: print the Rust heap periodically (memory tests).

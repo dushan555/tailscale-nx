@@ -196,6 +196,7 @@ impl Node<'_> {
         parse_prefixes(self.allowed_ips.as_deref()).into_iter().filter(|p| p.len == 0).collect()
     }
 
+    #[allow(dead_code)] // exercised by tests; engine checks exit_routes directly
     pub fn is_exit_node(&self) -> bool {
         !self.exit_routes().is_empty()
     }
