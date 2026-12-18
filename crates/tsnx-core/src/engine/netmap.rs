@@ -77,6 +77,9 @@ impl DnsRecord<'_> {
 pub struct Node<'a> {
     #[serde(rename = "ID", default)]
     pub id: i64,
+    /// Stable node ID, as reported in Hostinfo.ExitNodeID when selected.
+    #[serde(rename = "StableID", borrow, default)]
+    pub stable_id: Cow<'a, str>,
     #[serde(borrow, default)]
     pub name: Cow<'a, str>,
     #[serde(borrow, default)]
@@ -185,6 +188,16 @@ impl Node<'_> {
     pub fn subnet_routes(&self) -> Vec<Prefix> {
         let own = self.addresses();
         parse_prefixes(self.allowed_ips.as_deref()).into_iter().filter(|p| p.len != 0 && !own.contains(p)).collect()
+    }
+
+    /// Default routes the node serves as an exit node (0.0.0.0/0, ::/0).
+    /// Only ever routed to when this node is the selected exit node.
+    pub fn exit_routes(&self) -> Vec<Prefix> {
+        parse_prefixes(self.allowed_ips.as_deref()).into_iter().filter(|p| p.len == 0).collect()
+    }
+
+    pub fn is_exit_node(&self) -> bool {
+        !self.exit_routes().is_empty()
     }
 
     pub fn endpoints(&self) -> Vec<SocketAddr> {
@@ -355,7 +368,7 @@ mod tests {
             "900": {"RegionID": 900, "Nodes": [{"HostName": "derp.local", "IPv4": "none", "STUNPort": -1, "DERPPort": 8443}]}
         }, "OmitDefaultRegions": false},
         "Peers": [
-            {"ID": 7, "Name": "peer é.ts.net.", "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202",
+            {"ID": 7, "StableID": "n7stable", "Name": "peer é.ts.net.", "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202",
              "DiscoKey": "discokey:0303030303030303030303030303030303030303030303030303030303030303",
              "Addresses": ["100.64.0.7/32"], "AllowedIPs": ["100.64.0.7/32", "10.0.0.0/8", "0.0.0.0/0", "::/0"],
              "Endpoints": ["198.51.100.4:41641", "[2001:db8::1]:41641"], "HomeDERP": 1, "CapMap": {"x": [1, 2]}, "User": 5, "Tags": null},
@@ -404,6 +417,13 @@ mod tests {
         assert!(peers[1].tagged && peers[1].user == 9);
         assert!(peers[1].subnet_routes().is_empty() && peers[1].endpoints().is_empty());
         assert_eq!(peers[0].subnet_routes(), [parse_prefix("10.0.0.0/8").unwrap()]);
+        assert_eq!(peers[0].stable_id, "n7stable");
+        assert!(peers[0].is_exit_node());
+        assert_eq!(
+            peers[0].exit_routes(),
+            [parse_prefix("0.0.0.0/0").unwrap(), parse_prefix("::/0").unwrap()]
+        );
+        assert!(!peers[1].is_exit_node() && peers[1].exit_routes().is_empty());
 
         assert_eq!(m.peers_removed.as_deref(), Some(&[3][..]));
         let patch = &m.peers_changed_patch.as_ref().unwrap()[0];

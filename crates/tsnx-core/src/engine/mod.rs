@@ -83,13 +83,20 @@ pub struct EngineConfig {
 
 struct Peer {
     name: String,
+    /// Stable node ID (for Hostinfo.ExitNodeID when selected as exit).
+    stable_id: String,
     key: NodePublicKey,
     disco: Option<DiscoPublicKey>,
+    /// The peer's own tailnet addresses.
+    addresses: Vec<Prefix>,
     /// What this peer may source, and what we route to it: its addresses,
-    /// plus its subnet routes if we accept them.
+    /// plus its subnet routes if we accept them, plus its default routes
+    /// if it is the selected exit node. Rebuilt by `rebuild_prefixes`.
     prefixes: Vec<Prefix>,
     /// Subnet routes it serves (accepted or not).
     routes: Vec<Prefix>,
+    /// Default routes it serves as an exit node (0.0.0.0/0, ::/0).
+    exit_routes: Vec<Prefix>,
     home_derp: Option<u32>,
     endpoints: Vec<SocketAddr>,
     wg: PeerId,
@@ -183,6 +190,14 @@ pub struct Engine {
     file_sharing: bool,
     /// Use peers' subnet routes (like `tailscale up --accept-routes`).
     accept_routes: bool,
+    /// Exit node the user asked for (peer name, tailnet address or
+    /// StableID), kept across netmaps so it resolves when the peer appears.
+    exit_selector: Option<String>,
+    /// The peer currently routing our internet traffic, once the selector
+    /// resolved to a peer that actually serves default routes.
+    exit_node: Option<i64>,
+    /// Selector state last warned about, so a missing exit node logs once.
+    exit_warned: Option<String>,
     /// The tailnet's own A records (DNSConfig.ExtraRecords): name without
     /// the trailing dot, and address.
     dns_records: Vec<(String, core::net::Ipv4Addr)>,
@@ -195,6 +210,15 @@ pub struct Host<'a> {
     pub ip: core::net::Ipv4Addr,
     pub name: &'a str,
     pub short: Option<&'a str>,
+}
+
+/// A peer that can be selected as exit node, for the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitNode {
+    /// First label of its MagicDNS name.
+    pub name: String,
+    pub ipv4: Option<core::net::Ipv4Addr>,
+    pub selected: bool,
 }
 
 /// How often buffers that grew for a burst are shrunk back.
@@ -251,6 +275,9 @@ impl Engine {
             self_tagged: false,
             file_sharing: false,
             accept_routes: false,
+            exit_selector: None,
+            exit_node: None,
+            exit_warned: None,
             dns_records: Vec::new(),
         })
     }
@@ -287,7 +314,7 @@ impl Engine {
             out.push(node(a, &self.self_name));
         }
         for p in self.peers.values() {
-            if let Some(a) = v4(&p.prefixes) {
+            if let Some(a) = v4(&p.addresses) {
                 out.push(node(a, &p.name));
             }
         }
@@ -303,26 +330,132 @@ impl Engine {
     /// Uses (or stops using) peers' subnet routes.
     pub fn set_accept_routes(&mut self, on: bool) {
         self.accept_routes = on;
-        for p in self.peers.values_mut() {
-            p.prefixes.retain(|pre| !p.routes.contains(pre));
-            if on {
-                p.prefixes.extend(p.routes.iter().copied());
-            }
-        }
+        self.rebuild_prefixes();
     }
 
-    /// Subnet routes in use (see [`Self::set_accept_routes`]) as (network,
-    /// prefix length), each once.
+    /// Routes in use as (network, prefix length), each once: accepted
+    /// subnet routes, plus the selected exit node's default routes. The
+    /// capture layer uses this to decide which destinations enter the
+    /// tunnel, so a 0.0.0.0/0 here means "all internet traffic".
     pub fn routes(&self) -> Vec<(IpAddr, u8)> {
         let mut out = Vec::new();
+        let mut push = |r: &Prefix| {
+            if !out.contains(&(r.addr, r.len)) {
+                out.push((r.addr, r.len));
+            }
+        };
         if self.accept_routes {
             for r in self.peers.values().flat_map(|p| p.routes.iter()) {
-                if !out.contains(&(r.addr, r.len)) {
-                    out.push((r.addr, r.len));
-                }
+                push(r);
+            }
+        }
+        if let Some(peer) = self.exit_node.and_then(|id| self.peers.get(&id)) {
+            for r in &peer.exit_routes {
+                push(r);
             }
         }
         out
+    }
+
+    /// Selects the exit node by peer name (full or first label), tailnet
+    /// address or StableID; `None` (or "", "off", "none") stops using one.
+    /// The selector is remembered: if the peer isn't in the netmap yet (or
+    /// hasn't been granted its default routes yet), it takes effect when
+    /// it appears. Until then traffic goes direct (fail-open).
+    pub fn set_exit_node(&mut self, selector: Option<&str>) {
+        let selector = selector.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off") && !s.eq_ignore_ascii_case("none"));
+        self.exit_selector = selector.map(String::from);
+        self.exit_warned = None;
+        self.resolve_exit_node();
+    }
+
+    /// The exit node selector as set, if any.
+    pub fn exit_selector(&self) -> Option<&str> {
+        self.exit_selector.as_deref()
+    }
+
+    /// Short name of the peer currently routing our internet traffic.
+    pub fn selected_exit_node(&self) -> Option<String> {
+        self.exit_node.and_then(|id| self.peers.get(&id)).map(|p| short_name(&p.name).into())
+    }
+
+    /// Peers serving default routes, for the UI's exit-node picker.
+    pub fn exit_nodes(&self) -> Vec<ExitNode> {
+        let mut out: Vec<ExitNode> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| !p.exit_routes.is_empty())
+            .map(|(&id, p)| ExitNode {
+                name: short_name(&p.name).into(),
+                ipv4: p.addresses.iter().find_map(|pre| match pre.addr {
+                    IpAddr::V4(a) => Some(a),
+                    IpAddr::V6(_) => None,
+                }),
+                selected: self.exit_node == Some(id),
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    fn peer_matches(peer: &Peer, selector: &str) -> bool {
+        peer.stable_id == selector
+            || peer.name.trim_end_matches('.').eq_ignore_ascii_case(selector.trim_end_matches('.'))
+            || short_name(&peer.name).eq_ignore_ascii_case(selector)
+            || peer.addresses.iter().any(|pre| pre.addr.to_string() == selector)
+    }
+
+    /// Resolves the selector against the current peer table, rebuilds
+    /// routing prefixes, and reports the choice to the control server.
+    /// The StableID is reported as soon as the peer is known, even before
+    /// its default routes arrive: the server may only grant them to a
+    /// node that has reported selecting that exit node.
+    fn resolve_exit_node(&mut self) {
+        let matched = self
+            .exit_selector
+            .as_deref()
+            .and_then(|sel| self.peers.iter().find(|(_, p)| Self::peer_matches(p, sel)).map(|(&id, _)| id));
+        let routing = matched.filter(|id| self.peers.get(id).is_some_and(|p| !p.exit_routes.is_empty()));
+        if routing != self.exit_node {
+            self.exit_node = routing;
+            match routing.and_then(|id| self.peers.get(&id)) {
+                Some(p) => self.events.push_back(Event::Log(format!("exit node: {} (internet traffic via the tailnet)", short_name(&p.name)))),
+                None if self.exit_selector.is_some() => {}
+                None => self.events.push_back(Event::Log("exit node: off (internet traffic direct)".into())),
+            }
+            self.events.push_back(Event::Peers(self.peers.len()));
+        }
+        // Warn once per selector state when it can't take effect (yet).
+        let warn = match (&self.exit_selector, matched, routing) {
+            (Some(sel), None, _) => Some(format!("exit node {sel}: no such peer yet; internet traffic direct")),
+            (Some(sel), Some(_), None) => {
+                Some(format!("exit node {sel}: peer serves no default routes (not approved as exit node?); internet traffic direct"))
+            }
+            _ => None,
+        };
+        if warn != self.exit_warned {
+            if let Some(w) = &warn {
+                self.events.push_back(Event::Log(w.clone()));
+            }
+            self.exit_warned = warn;
+        }
+        let stable = matched.and_then(|id| self.peers.get(&id)).map(|p| p.stable_id.clone()).filter(|s| !s.is_empty());
+        self.control.set_exit_node_id(stable);
+        self.rebuild_prefixes();
+    }
+
+    fn rebuild_prefixes(&mut self) {
+        let (accept, exit) = (self.accept_routes, self.exit_node);
+        for (&id, p) in self.peers.iter_mut() {
+            p.prefixes.clear();
+            p.prefixes.extend(p.addresses.iter().copied());
+            if accept {
+                p.prefixes.extend(p.routes.iter().copied());
+            }
+            if exit == Some(id) {
+                p.prefixes.extend(p.exit_routes.iter().copied());
+            }
+        }
     }
 
     /// The overlay socket API. Call [`Engine::flush`] after using it so
@@ -706,7 +839,19 @@ impl Engine {
                     log::debug!("dropping packet from {src_ip}: not in {}'s prefixes", peer.name);
                     continue;
                 }
-                if !self.filter.allows_inbound(&p, self.now) {
+                // From the selected exit node, a source outside its own
+                // addresses/subnet routes is internet traffic: only replies
+                // to connections we started may come in, whatever the ACL
+                // says (a default allow-all ACL must not expose listeners
+                // to the internet through the exit node).
+                let via_exit = self.exit_node == Some(node_id)
+                    && !peer.addresses.iter().chain(peer.routes.iter()).any(|pre| pre.contains(src_ip));
+                if via_exit {
+                    if !self.filter.is_reply(&p, self.now) {
+                        log::debug!("dropping packet from {src_ip}: not a reply (via exit node)");
+                        continue;
+                    }
+                } else if !self.filter.allows_inbound(&p, self.now) {
                     log::debug!("dropping packet from {src_ip}: not allowed by the tailnet's access rules");
                     continue;
                 }
@@ -893,6 +1038,11 @@ impl Engine {
             self.reset_wg_session(id, "peer disco key changed");
         }
         if changed {
+            // Peers appeared/changed/vanished: the exit selector may now
+            // resolve (or stop resolving), and prefixes need rebuilding.
+            self.resolve_exit_node();
+        }
+        if changed {
             self.events.push_back(Event::Peers(self.peers.len()));
         }
         Ok(())
@@ -902,10 +1052,9 @@ impl Engine {
         let Some(key) = n.key() else { return };
         let disco_key = n.disco_key();
         let routes = n.subnet_routes();
-        let mut prefixes = n.addresses();
-        if self.accept_routes {
-            prefixes.extend(routes.iter().copied());
-        }
+        let exit_routes = n.exit_routes();
+        let addresses = n.addresses();
+        let prefixes = addresses.clone();
         let home_derp = n.home_derp();
         let wg = match self.peers.get(&n.id) {
             Some(existing) => existing.wg,
@@ -935,10 +1084,13 @@ impl Engine {
             n.id,
             Peer {
                 name: n.name.as_ref().into(),
+                stable_id: n.stable_id.as_ref().into(),
                 key,
                 disco: disco_key,
+                addresses,
                 prefixes,
                 routes,
+                exit_routes,
                 home_derp,
                 endpoints: n.endpoints(),
                 wg,
@@ -1120,6 +1272,10 @@ impl Engine {
     }
 }
 
+fn short_name(name: &str) -> &str {
+    name.split('.').next().unwrap_or_default()
+}
+
 fn key_bytes(k: &NodePublicKey) -> [u8; 32] {
     k.as_bytes().try_into().expect("32-byte key")
 }
@@ -1159,10 +1315,13 @@ mod tests {
     pub(super) fn add_peer(e: &mut Engine, id: i64, name: &str, home_derp: Option<u32>, path: magic::PathState) {
         let peer = Peer {
             name: name.into(),
+            stable_id: String::new(),
             key: NodePublicKey::from_bytes([id as u8; 32]),
             disco: None,
+            addresses: Vec::new(),
             prefixes: Vec::new(),
             routes: Vec::new(),
+            exit_routes: Vec::new(),
             home_derp,
             endpoints: Vec::new(),
             wg: PeerId(id as u32),
@@ -1177,7 +1336,7 @@ mod tests {
     fn hosts_have_the_tailnets_own_records_by_exact_name() {
         let mut e = engine(Instant::from_nanos(1_000_000_000));
         add_peer(&mut e, 7, "nas.example.ts.net.", None, magic::PathState::default());
-        e.peers.get_mut(&7).unwrap().prefixes.push(netmap::parse_prefix("100.64.0.10/32").unwrap());
+        e.peers.get_mut(&7).unwrap().addresses.push(netmap::parse_prefix("100.64.0.10/32").unwrap());
         let map = br#"{"DNSConfig": {"ExtraRecords": [
             {"Name": "drive.nas.example.com.", "Type": "A", "Value": "100.64.0.10"},
             {"Name": "NAS.example.ts.net", "Type": "A", "Value": "100.64.0.99"},
@@ -1203,6 +1362,60 @@ mod tests {
         e.apply_map(br#"{"DNSConfig": {"Resolvers": []}}"#).unwrap();
         assert_eq!(e.hosts().len(), 1);
         assert!(e.events.iter().any(|ev| matches!(ev, Event::Peers(1))));
+    }
+
+    const EXIT_MAP: &str = r#"{"Peers": [
+        {"ID": 7, "StableID": "n7stable", "Name": "win-pc.tail1234.ts.net.",
+         "Key": "nodekey:0707070707070707070707070707070707070707070707070707070707070707",
+         "Addresses": ["100.64.0.7/32"], "AllowedIPs": ["100.64.0.7/32", "192.168.1.0/24", "0.0.0.0/0", "::/0"], "User": 5},
+        {"ID": 8, "StableID": "n8stable", "Name": "nas.tail1234.ts.net.",
+         "Key": "nodekey:0808080808080808080808080808080808080808080808080808080808080808",
+         "Addresses": ["100.64.0.8/32"], "AllowedIPs": ["100.64.0.8/32", "10.0.0.0/8"], "User": 5}
+    ]}"#;
+
+    #[test]
+    fn exit_node_selection_routes_internet_via_the_peer() {
+        let mut e = engine(Instant::from_nanos(1_000_000_000));
+        // Selector set before the peer is known: resolves on the netmap.
+        e.set_exit_node(Some("win-pc"));
+        assert_eq!(e.selected_exit_node(), None);
+        e.apply_map(EXIT_MAP.as_bytes()).unwrap();
+        assert_eq!(e.selected_exit_node().as_deref(), Some("win-pc"));
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(e.route(ip("203.0.113.7")).map(|p| short_name(&p.name)), Some("win-pc"), "internet via exit");
+        assert_eq!(e.route(ip("100.64.0.8")).map(|p| short_name(&p.name)), Some("nas"), "tailnet still direct");
+        assert!(e.routes().contains(&(ip("0.0.0.0"), 0)), "default route exported for capture");
+        assert_eq!(
+            e.exit_nodes(),
+            [ExitNode { name: "win-pc".into(), ipv4: Some("100.64.0.7".parse().unwrap()), selected: true }]
+        );
+        // Subnet routes stay opt-in even for the exit peer.
+        assert_eq!(e.route(ip("192.168.1.10")).map(|p| short_name(&p.name)), Some("win-pc"), "via default route");
+        e.set_accept_routes(true);
+        assert!(e.routes().contains(&(ip("192.168.1.0"), 24)));
+        // Off: internet has no route again.
+        e.set_exit_node(None);
+        assert_eq!(e.selected_exit_node(), None);
+        assert!(e.route(ip("203.0.113.7")).is_none());
+        assert!(!e.routes().contains(&(ip("0.0.0.0"), 0)));
+        // Match by tailnet address and by StableID too.
+        e.set_exit_node(Some("100.64.0.7"));
+        assert_eq!(e.selected_exit_node().as_deref(), Some("win-pc"));
+        e.set_exit_node(Some("n8stable"));
+        assert_eq!(e.selected_exit_node(), None, "nas serves no default routes: fail-open");
+        assert!(e.route(ip("203.0.113.7")).is_none());
+    }
+
+    #[test]
+    fn exit_node_peer_removed_falls_open() {
+        let mut e = engine(Instant::from_nanos(1_000_000_000));
+        e.apply_map(EXIT_MAP.as_bytes()).unwrap();
+        e.set_exit_node(Some("win-pc.tail1234.ts.net"));
+        assert_eq!(e.selected_exit_node().as_deref(), Some("win-pc"));
+        e.apply_map(br#"{"PeersRemoved": [7]}"#).unwrap();
+        assert_eq!(e.selected_exit_node(), None);
+        assert!(e.route("203.0.113.7".parse().unwrap()).is_none());
+        assert!(e.exit_nodes().is_empty());
     }
 
     #[test]

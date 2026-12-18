@@ -125,6 +125,8 @@ pub struct ControlClient {
     ephemeral: [u8; 32],
     preferred_derp: Option<u32>,
     peerapi_port: Option<u16>,
+    /// StableID of the selected exit node, reported in Hostinfo.
+    exit_node_id: Option<String>,
     endpoints: Vec<core::net::SocketAddr>,
     /// Immediate re-registrations after login-flow hiccups (bounded).
     register_retries: u32,
@@ -182,6 +184,7 @@ impl ControlClient {
             ephemeral: [0; 32],
             preferred_derp: None,
             peerapi_port: None,
+            exit_node_id: None,
             endpoints: Vec::new(),
             register_retries: 0,
             old_node_key: None,
@@ -280,6 +283,19 @@ impl ControlClient {
             return;
         }
         self.peerapi_port = port;
+        if let Err(e) = self.push_net_info() {
+            self.fail(&e);
+        }
+    }
+
+    /// Reports the selected exit node (its StableID) in Hostinfo, like
+    /// `tailscale set --exit-node`. The control server may only grant the
+    /// exit node's default routes once this is reported.
+    pub fn set_exit_node_id(&mut self, id: Option<String>) {
+        if self.exit_node_id == id {
+            return;
+        }
+        self.exit_node_id = id;
         if let Err(e) = self.push_net_info() {
             self.fail(&e);
         }
@@ -571,8 +587,12 @@ impl ControlClient {
             Some(p) => format!(r#","Services":[{{"Proto":"peerapi4","Port":{p}}},{{"Proto":"peerapi6","Port":{p}}}]"#),
             None => String::new(),
         };
+        let exit_node = match &self.exit_node_id {
+            Some(id) => format!(r#","ExitNodeID":{}"#, json_string(id)),
+            None => String::new(),
+        };
         format!(
-            r#"{{"IPNVersion":"{}-tsnx","Hostname":{},"OS":"linux","OSVersion":"Horizon","DeviceModel":"Nintendo Switch","GoArch":"arm64"{services}{net_info}}}"#,
+            r#"{{"IPNVersion":"{}-tsnx","Hostname":{},"OS":"linux","OSVersion":"Horizon","DeviceModel":"Nintendo Switch","GoArch":"arm64"{services}{net_info}{exit_node}}}"#,
             crate::VERSION,
             json_string(&self.cfg.hostname)
         )

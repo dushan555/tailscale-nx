@@ -229,7 +229,25 @@ typedef struct {
 } TsnxPrefix;
 void tsnx_engine_set_accept_routes(TsnxEngine *e, bool on);
 // Copies up to cap routes in use into out; returns how many there are.
+// Includes the selected exit node's default routes (0.0.0.0/0, ::/0).
 size_t tsnx_engine_routes(TsnxEngine *e, TsnxPrefix *out, size_t cap);
+
+// Exit node: route internet traffic through a peer serving default routes.
+// Select by peer name (full or first label), tailnet address or StableID;
+// NULL, "" or "off" stops. Remembered across netmaps and takes effect when
+// the peer appears with default routes; until then traffic goes direct.
+void tsnx_engine_set_exit_node(TsnxEngine *e, const char *selector);
+typedef struct {
+    char name[32];     // first label, NUL-terminated
+    uint8_t ipv4[4];   // tailnet address, 0.0.0.0 if none
+    uint8_t selected;  // 1: currently routing our internet traffic
+    uint8_t reserved[3];
+} TsnxExitNode;
+// Copies up to max exit-node candidates into out; returns how many there are.
+size_t tsnx_engine_exit_nodes(TsnxEngine *e, TsnxExitNode *out, size_t max);
+// Writes the short name of the exit node in use ("" if none) into buf,
+// NUL-terminated. Returns its length.
+size_t tsnx_engine_selected_exit_node(TsnxEngine *e, char *buf, size_t cap);
 
 // Must be provided by the embedding program on no_std targets. Called with a
 // (non NUL-terminated) panic message; must not return.

@@ -30,7 +30,8 @@ const DEFAULT_PROTOS: [u8; 4] = [PROTO_TCP, PROTO_UDP, PROTO_ICMP, PROTO_ICMPV6]
 /// How long a UDP flow we started accepts replies after its last packet.
 const UDP_FLOW_TTL: Duration = Duration::from_secs(120);
 /// Bound on tracked UDP flows (oldest dropped first).
-const MAX_UDP_FLOWS: usize = 256;
+// Exit-node traffic makes many more UDP flows (DNS, games, streams).
+const MAX_UDP_FLOWS: usize = 1024;
 
 /// A rule as the control server encodes it (Go `tailcfg.FilterRule`).
 #[derive(Deserialize, Debug, Clone)]
@@ -265,9 +266,11 @@ impl Filter {
         self.udp_flows.insert((s.dst, s.dst_port, s.src_port), now);
     }
 
-    /// Whether an incoming packet (already checked to come from its peer's
-    /// own addresses) may be delivered.
-    pub fn allows_inbound(&mut self, pkt: &[u8], now: Instant) -> bool {
+    /// Whether an incoming packet is a reply to traffic we started (or a
+    /// later fragment of one): TCP without a bare SYN, UDP matching an
+    /// outbound flow, ICMP other than an echo request. Exit-node traffic
+    /// from the internet is only ever let in through this door.
+    pub fn is_reply(&mut self, pkt: &[u8], now: Instant) -> bool {
         let Some(s) = summarize(pkt) else { return false };
         // A fragment after the first has no ports to judge. As Tailscale's
         // filter does, let it through: the first is judged, and without it
@@ -276,17 +279,25 @@ impl Filter {
             return true;
         }
         match s.proto {
-            PROTO_TCP if !s.tcp_open => return true,
-            PROTO_UDP => {
-                if let Some(t) = self.udp_flows.get_mut(&(s.src, s.src_port, s.dst_port)) {
-                    if now.saturating_duration_since(*t) < UDP_FLOW_TTL {
-                        *t = now;
-                        return true;
-                    }
+            PROTO_TCP => !s.tcp_open,
+            PROTO_UDP => match self.udp_flows.get_mut(&(s.src, s.src_port, s.dst_port)) {
+                Some(t) if now.saturating_duration_since(*t) < UDP_FLOW_TTL => {
+                    *t = now;
+                    true
                 }
-            }
-            PROTO_ICMP | PROTO_ICMPV6 if !s.echo_request => return true,
-            _ => {}
+                _ => false,
+            },
+            PROTO_ICMP | PROTO_ICMPV6 => !s.echo_request,
+            _ => false,
+        }
+    }
+
+    /// Whether an incoming packet (already checked to come from its peer's
+    /// own addresses) may be delivered.
+    pub fn allows_inbound(&mut self, pkt: &[u8], now: Instant) -> bool {
+        let Some(s) = summarize(pkt) else { return false };
+        if self.is_reply(pkt, now) {
+            return true;
         }
         let Some(sets) = &self.sets else { return false };
         let dst_port = matches!(s.proto, PROTO_TCP | PROTO_UDP).then_some(s.dst_port);
@@ -383,6 +394,24 @@ mod tests {
         let mut later = v4(PROTO_UDP, PEER, ME, 0, 0, 0, 0);
         later[7] = 0xb9; // offset 185 * 8 = 1480 bytes, no ports
         assert!(f.allows_inbound(&later, t), "a later fragment has nothing to judge");
+    }
+
+    #[test]
+    fn is_reply_only_lets_replies_in() {
+        // Even with an allow-everything ACL, internet traffic arriving via
+        // an exit node must not open new connections to us.
+        let mut f = Filter::default();
+        let t = Instant::from_millis(0);
+        let r = rules(r#"[{"SrcIPs":["*"],"DstPorts":[{"IP":"*","Ports":{"First":0,"Last":65535}}]}]"#);
+        f.update(Some(&r), None);
+        let inet = [203, 0, 113, 7];
+        assert!(!f.is_reply(&v4(PROTO_TCP, inet, ME, 5000, 22, SYN, 0), t), "bare SYN is not a reply");
+        assert!(f.is_reply(&v4(PROTO_TCP, inet, ME, 443, 5000, SYN | ACK, 0), t));
+        assert!(!f.is_reply(&v4(PROTO_UDP, inet, ME, 53, 6000, 0, 0), t), "no outbound flow");
+        f.note_outbound(&v4(PROTO_UDP, ME, inet, 6000, 53, 0, 0), t);
+        assert!(f.is_reply(&v4(PROTO_UDP, inet, ME, 53, 6000, 0, 0), t));
+        assert!(!f.is_reply(&v4(PROTO_ICMP, inet, ME, 0, 0, 0, 8), t), "echo request");
+        assert!(f.is_reply(&v4(PROTO_ICMP, inet, ME, 0, 0, 0, 0), t), "echo reply");
     }
 
     #[test]

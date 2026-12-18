@@ -705,3 +705,53 @@ pub unsafe extern "C" fn tsnx_engine_routes(e: *mut TsnxEngine, out: *mut TsnxPr
     }
     routes.len()
 }
+
+// ---- exit node ------------------------------------------------------------
+
+/// Selects the exit node by peer name (full or first label), tailnet
+/// address or StableID; NULL/"" /"off" stops using one. Remembered across
+/// netmaps; takes effect when the peer serves default routes.
+#[no_mangle]
+pub unsafe extern "C" fn tsnx_engine_set_exit_node(e: *mut TsnxEngine, selector: *const c_char) {
+    (*e).engine.set_exit_node(cstr(selector));
+}
+
+/// A peer that can be selected as exit node.
+#[repr(C)]
+pub struct TsnxExitNode {
+    pub name: [c_char; 32], // first label, NUL-terminated
+    pub ipv4: [u8; 4],      // tailnet address, 0.0.0.0 if none
+    pub selected: u8,       // 1: currently routing our internet traffic
+    pub _reserved: [u8; 3],
+}
+
+/// Copies up to `max` exit-node candidates into `out`; returns how many
+/// there are in all.
+#[no_mangle]
+pub unsafe extern "C" fn tsnx_engine_exit_nodes(e: *mut TsnxEngine, out: *mut TsnxExitNode, max: usize) -> usize {
+    let nodes = (*e).engine.exit_nodes();
+    for (i, n) in nodes.iter().take(max).enumerate() {
+        let o = &mut *out.add(i);
+        o.name = [0; 32];
+        for (dst, src) in o.name.iter_mut().zip(n.name.bytes().take(31)) {
+            *dst = src as c_char;
+        }
+        o.ipv4 = n.ipv4.map_or([0; 4], |a| a.octets());
+        o.selected = u8::from(n.selected);
+        o._reserved = [0; 3];
+    }
+    nodes.len()
+}
+
+/// Writes the short name of the exit node currently in use (or "" when
+/// none) into `buf`, NUL-terminated. Returns its length.
+#[no_mangle]
+pub unsafe extern "C" fn tsnx_engine_selected_exit_node(e: *mut TsnxEngine, buf: *mut c_char, cap: usize) -> usize {
+    let name = (*e).engine.selected_exit_node().unwrap_or_default();
+    if cap > 0 {
+        let n = name.len().min(cap - 1);
+        core::ptr::copy_nonoverlapping(name.as_ptr().cast::<c_char>(), buf, n);
+        *buf.add(n) = 0;
+    }
+    name.len()
+}
