@@ -16,7 +16,7 @@
     AMS_SF_METHOD_INFO(C, H, 4, Result, Stop,         (sf::Out<u32> out_code, sf::Out<u32> out_detail),       (out_code, out_detail))  \
     AMS_SF_METHOD_INFO(C, H, 5, Result, GetActivePeers, (const sf::OutBuffer &peers, sf::Out<u32> out_count),   (peers, out_count))          \
     AMS_SF_METHOD_INFO(C, H, 6, Result, GetExitNodes,   (const sf::OutBuffer &nodes, sf::Out<u32> out_count),   (nodes, out_count))          \
-    AMS_SF_METHOD_INFO(C, H, 7, Result, SetExitNode,    (const sf::InAutoSelectBuffer &sel, sf::Out<u32> out_ok), (sel, out_ok))
+    AMS_SF_METHOD_INFO(C, H, 7, Result, SetExitNode,    (u32 reserved, const sf::InAutoSelectBuffer &sel, sf::Out<u32> out_ok), (reserved, sel, out_ok))
 
 AMS_SF_DEFINE_INTERFACE(ams::ctl, ICtl, TSNX_CTL_INTERFACE_INFO, 0x7473636C)
 
@@ -72,7 +72,7 @@ namespace ams::ctl {
                 R_SUCCEED();
             }
 
-            Result SetExitNode(const sf::InAutoSelectBuffer &sel, sf::Out<u32> out_ok) {
+            Result SetExitNode(u32, const sf::InAutoSelectBuffer &sel, sf::Out<u32> out_ok) {
                 // Selector is a short name/address; anything longer is refused
                 // rather than truncated into a different peer.
                 char buf[64] = {};
