@@ -5,7 +5,8 @@
 {
   "tagOwners": {"tag:relay": ["tsnx@"]},
   "acls": [
-    {"action": "accept", "src": ["*"], "dst": ["*:1-7776", "*:7778-65535"]}
+    {"action": "accept", "src": ["*"], "dst": ["*:1-7776", "*:7778-65535"]},
+    {"action": "accept", "src": ["*"], "dst": ["autogroup:internet:*"]}
   ],
   "grants": [
     {"src": ["*"], "dst": ["tag:relay"], "app": {"tailscale.com/cap/relay": []}}

@@ -130,6 +130,27 @@ services:
         condition: service_healthy
     profiles: [peer]
 
+  # "The internet" for the exit-node test: not on the tailnet, answers with
+  # the source address it saw (the exit node's LAN address when SNATed).
+  internet:
+    image: python:3-alpine
+    command:
+      - python3
+      - -c
+      - |
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = ("from " + self.client_address[0]).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *a): pass
+        HTTPServer(("0.0.0.0", 8080), H).serve_forever()
+    networks:
+      tsnx:
+        ipv4_address: 172.30.0.50
+    profiles: [peer]
+
   # tsnx-host built for Linux and run on the compose network, so direct UDP
   # paths to peer1 are possible (the Mac cannot reach container IPs).
   # Build:  docker compose run --rm tsnx-build

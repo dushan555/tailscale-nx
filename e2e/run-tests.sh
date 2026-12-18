@@ -224,6 +224,28 @@ fi
 peer tailscale set --advertise-routes=
 peer ip addr del 10.123.0.1/32 dev lo
 
+# 10b. Exit node: peer1 offers one; the "internet" container (172.30.0.50,
+# not on the tailnet) echoes the source it saw. The client drops direct
+# traffic to it, so only the tunnel can reach it, and the source must be
+# peer1's LAN address (172.30.0.20, SNAT). Without an exit node selected the
+# same curl must fail (fail-open to a dropped direct path).
+peer sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+peer tailscale set --advertise-exit-node
+hs nodes approve-routes -i "$peer_id" -r 0.0.0.0/0,::/0 >/dev/null
+exitcurl() {  # TSNX_EXIT_NODE value (empty: none)
+  docker compose run --rm -T -e TSNX_CONTROL_URL=https://headscale -e TSNX_EXTRA_ROOT=/state/certs/ca.der \
+    -e TSNX_STATE=/state/host/exit.state -e TSNX_AUTHKEY="$(cat state/authkey)" -e TSNX_HOSTNAME=tsnx-exit \
+    -e TSNX_PORT=41650 -e TSNX_WAIT_READY=1 -e TSNX_EXIT_NODE="$1" -e TSNX_EXIT_ALLOW_LAN=0 \
+    -e LD_PRELOAD=/src/target/linux/libtsnx_interpose.so \
+    --entrypoint sh tsnx -c "iptables -A OUTPUT -d 172.30.0.50 -j DROP; curl -s -m 8 http://172.30.0.50:8080/"
+}
+if exitcurl peer1 2>/tmp/tsnx-e2e-exit.log | grep -q "from 172.30.0.20" && ! exitcurl "" 2>/dev/null | grep -q "from"; then
+  pass "exit node (internet via peer1, direct blocked)"
+else
+  fail "exit node (see /tmp/tsnx-e2e-exit.log)"
+fi
+peer tailscale set --advertise-exit-node=false
+
 # 11. Losing the control server: the engine reports the map stream gone and
 # back (what turns the overlay's "Connected" into "Reconnecting...").
 CTL=tsnx-e2e-control
