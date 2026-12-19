@@ -91,8 +91,13 @@ typedef struct {
     uint8_t reserved[3];
 } TsnxCtlExitNode;
 
+typedef struct {
+    char selector[64];  // exit node name/address, empty: off, NUL-terminated
+} TsnxCtlExitSel;
+
 #ifdef __cplusplus
 static_assert(sizeof(TsnxCtlStatus) == 64, "TsnxCtlStatus layout");
+static_assert(sizeof(TsnxCtlExitSel) == 64, "TsnxCtlExitSel layout");
 static_assert(sizeof(TsnxCtlPeer) == 40, "TsnxCtlPeer layout");
 static_assert(sizeof(TsnxCtlExitNode) == 40, "TsnxCtlExitNode layout");
 #endif

@@ -56,17 +56,45 @@ mod limits {
 use limits::*;
 /// Smallest TCP buffer (each direction): a few full-size segments.
 const TCP_MIN: usize = 4 << 10;
+/// Budget bytes outbound connections may not take, so an inbound connection
+/// (an FTP data channel, say) can still be funded while captured internet
+/// traffic holds the rest. Without it, exit-node connections could shrink
+/// an inbound upload's window to TCP_MIN — or refuse its listener outright
+/// (the SYN is then reset) — and the transfer stalls or times out.
+const INBOUND_RESERVE: usize = 32 << 10;
+/// Free budget an inbound connection aims for by evicting closing sockets:
+/// enough for 16 KB buffers each way (see `inbound_buffer_size`).
+const INBOUND_FREE_TARGET: usize = 64 << 10;
+
+fn pow2_floor(n: usize) -> usize {
+    1usize << (usize::BITS - 1 - n.leading_zeros())
+}
 
 /// Buffer size (each direction) for a new TCP connection when `free` budget
 /// bytes are left: a tenth of it, rounded down to a power of two, between
-/// TCP_MIN and `max`. With the Switch's 320 KB: one connection at 32 KB, four
-/// at 16, four at 8 and eight at 4 (17 at once, before UDP queues).
+/// TCP_MIN and `max`. With the Switch's 320 KB budget (less the inbound
+/// reserve): one outbound connection at 32 KB, four at 16, four at 8 and
+/// four at 4 (13 at once, before UDP queues).
 fn tcp_buffer_size(free: usize, max: usize) -> usize {
     let tenth = free / 10;
     if tenth < TCP_MIN {
         return TCP_MIN;
     }
-    (1usize << (usize::BITS - 1 - tenth.leading_zeros())).clamp(TCP_MIN, max)
+    pow2_floor(tenth).clamp(TCP_MIN, max)
+}
+
+/// Buffer size (each direction) for an inbound connection: a quarter of
+/// what's free, so a server socket that arrives late (after captured
+/// internet connections took their share) still gets a usable window
+/// instead of the tenth an outbound connection would. The reserve alone
+/// (32 KB free) gives 8 KB; with closing sockets evicted to the target
+/// (64 KB free) it gives 16 KB.
+fn inbound_buffer_size(free: usize, max: usize) -> usize {
+    let quarter = free / 4;
+    if quarter < TCP_MIN {
+        return TCP_MIN;
+    }
+    pow2_floor(quarter).clamp(TCP_MIN, max)
 }
 
 /// Zero bytes: `len` of them, or half as many and so on down to TCP_MIN
@@ -362,7 +390,7 @@ impl Netstack {
                 return Err(NetError::AddrInUse);
             }
         }
-        let handle = self.new_tcp()?;
+        let handle = self.new_tcp(false)?;
         let port = if local_port != 0 { local_port } else { self.ephemeral_port() };
         let sock = self.sockets.get_mut::<tcp::Socket>(handle);
         if sock.connect(self.iface.context(), endpoint(remote), port).is_err() {
@@ -392,7 +420,13 @@ impl Netstack {
                 // Reset while queued: free it and try the next one, as a
                 // kernel would (servers treat a failed accept after poll
                 // said "ready" as fatal; sys-ftpd restarts itself).
-                None => self.remove_tcp(handle),
+                None => {
+                    let unread = self.sockets.get::<tcp::Socket>(handle).recv_queue();
+                    if unread > 0 {
+                        log::warn!("netstack: accepted connection reset with {unread} unread bytes; discarding");
+                    }
+                    self.remove_tcp(handle)
+                }
             }
         }
     }
@@ -518,14 +552,30 @@ impl Netstack {
     pub fn close(&mut self, id: SockId) {
         match self.socks.remove(&id) {
             Some(Sock::Tcp(h)) => {
-                self.sockets.get_mut::<tcp::Socket>(h).close();
+                // Bytes the peer sent (and we ACKed) that the app never
+                // read are lost here: log it, so a truncated upload can be
+                // told apart from one that never arrived.
+                let sock = self.sockets.get_mut::<tcp::Socket>(h);
+                let unread = sock.recv_queue();
+                if unread > 0 {
+                    log::info!("netstack: socket {id} closed with {unread} unread bytes (state {:?})", sock.state());
+                }
+                sock.close();
                 self.closing.push(h);
             }
             Some(Sock::Listener { listening, ready, .. }) => {
                 if let Some(h) = listening {
+                    let unread = self.sockets.get::<tcp::Socket>(h).recv_queue();
+                    if unread > 0 {
+                        log::info!("netstack: listener {id} closed with {unread} unread bytes on its pending connection");
+                    }
                     self.remove_tcp(h);
                 }
                 for h in ready {
+                    let unread = self.sockets.get::<tcp::Socket>(h).recv_queue();
+                    if unread > 0 {
+                        log::info!("netstack: listener {id} closed with {unread} unread bytes on an unaccepted connection");
+                    }
                     self.sockets.get_mut::<tcp::Socket>(h).abort();
                     self.closing.push(h);
                 }
@@ -557,21 +607,45 @@ impl Netstack {
     /// still finishing their shutdown give way first (oldest first): apps
     /// like Moonlight open and close many connections in a burst, and a
     /// live connection matters more than a polite goodbye on a dead one.
-    fn new_tcp(&mut self) -> Result<SocketHandle, NetError> {
-        while self.used.saturating_add(2 * TCP_MIN) > self.budget && !self.closing.is_empty() {
+    ///
+    /// Inbound sockets (funded when a SYN reaches a listener) are favoured
+    /// over outbound ones: outbound allocations may not take the last
+    /// `INBOUND_RESERVE` bytes of the budget, closing sockets are evicted
+    /// to reach a usable window rather than just a minimum fit, and the
+    /// buffers are sized from a quarter of what's free. A server the user
+    /// is actively uploading to (sys-ftpd) must not be starved by captured
+    /// internet connections the exit node brought in.
+    fn new_tcp(&mut self, inbound: bool) -> Result<SocketHandle, NetError> {
+        let reserve = INBOUND_RESERVE.min(self.budget / 4);
+        let cap = if inbound { self.budget } else { self.budget - reserve };
+        while !self.closing.is_empty()
+            && (self.used.saturating_add(2 * TCP_MIN) > cap
+                || (inbound && self.budget.saturating_sub(self.used) < INBOUND_FREE_TARGET))
+        {
             let h = self.closing.remove(0);
             // Dropped without its RST; the peer gets one if it sends again.
             self.remove_tcp(h);
         }
-        if self.used.saturating_add(2 * TCP_MIN) > self.budget {
+        if self.used.saturating_add(2 * TCP_MIN) > cap {
             return Err(NetError::NoBuffers);
         }
+        // Sized from the whole budget (so the first outbound connection
+        // still gets full buffers), then shrunk to fit under the cap: the
+        // reserve is only defended once allocations reach it.
         let free = self.budget - self.used;
+        let room = cap - self.used;
+        let size = |max| {
+            let mut n = if inbound { inbound_buffer_size(free, max) } else { tcp_buffer_size(free, max) };
+            while 2 * n > room && n > TCP_MIN {
+                n /= 2;
+            }
+            n
+        };
         // The budget doesn't see fragmentation: on the Switch's fixed heap a
         // buffer can fail to fit with budget to spare. Take smaller ones
         // then (a smaller window, a slower connection), and refuse the socket
         // only below TCP_MIN, rather than abort.
-        let (Some(rx), Some(tx)) = (zeroed_up_to(tcp_buffer_size(free, TCP_RX)), zeroed_up_to(tcp_buffer_size(free, TCP_TX))) else {
+        let (Some(rx), Some(tx)) = (zeroed_up_to(size(TCP_RX)), zeroed_up_to(size(TCP_TX))) else {
             return Err(NetError::NoBuffers);
         };
         self.used += rx.len() + tx.len();
@@ -587,7 +661,7 @@ impl Netstack {
     }
 
     fn new_listening(&mut self, port: u16) -> Result<SocketHandle, NetError> {
-        let handle = self.new_tcp()?;
+        let handle = self.new_tcp(true)?;
         if self.sockets.get_mut::<tcp::Socket>(handle).listen(port).is_err() {
             self.remove_tcp(handle);
             return Err(NetError::Invalid);
@@ -673,9 +747,31 @@ impl Netstack {
         }) else {
             return;
         };
-        if let Ok(h) = self.new_listening(port) {
-            if let Some(Sock::Listener { listening, .. }) = self.socks.get_mut(&id) {
-                *listening = Some(h);
+        match self.new_listening(port) {
+            Ok(h) => {
+                // A small window here is what makes an inbound upload crawl
+                // (window / RTT) while other connections hold the budget.
+                let window = self.sockets.get::<tcp::Socket>(h).recv_capacity();
+                if window < 16 << 10 {
+                    log::info!(
+                        "netstack: inbound connection on port {port} funded with a {window}-byte window (budget {}/{} used)",
+                        self.used,
+                        self.budget
+                    );
+                }
+                if let Some(Sock::Listener { listening, .. }) = self.socks.get_mut(&id) {
+                    *listening = Some(h);
+                }
+            }
+            Err(e) => {
+                // The SYN is about to be reset: say why, with the numbers
+                // that decide it (live vs closing sockets holding budget).
+                log::warn!(
+                    "netstack: cannot fund inbound connection on port {port}: {e:?} (budget {}/{} used, {} closing)",
+                    self.used,
+                    self.budget,
+                    self.closing.len()
+                );
             }
         }
     }
@@ -690,8 +786,15 @@ impl Netstack {
                 // Connections reset before being accepted: readiness must
                 // only report live ones.
                 ready.retain(|&h| {
-                    let alive = self.sockets.get::<tcp::Socket>(h).remote_endpoint().is_some();
+                    let sock = self.sockets.get::<tcp::Socket>(h);
+                    let alive = sock.remote_endpoint().is_some();
                     if !alive {
+                        if sock.recv_queue() > 0 {
+                            log::warn!(
+                                "netstack: unaccepted connection reset with {} unread bytes; discarding",
+                                sock.recv_queue()
+                            );
+                        }
                         dead.push(h);
                     }
                     alive
@@ -1453,7 +1556,8 @@ mod tests {
         while let Ok(s) = n.tcp_connect(peer(80 + open.len() as u16)) {
             open.push(s);
         }
-        assert_eq!(open.len(), 17, "connections that fit in the Switch's budget");
+        // 13, not 17: outbound connections may not take the inbound reserve.
+        assert_eq!(open.len(), 13, "outbound connections that fit outside the inbound reserve");
         for &s in &open[..2] {
             n.close(s);
         }
@@ -1463,6 +1567,54 @@ mod tests {
             assert!(n.peer_addr(s).is_some(), "open ones are never evicted");
         }
         assert!(n.buffer_usage() <= BUDGET);
+    }
+
+    /// Captured internet connections (exit node) filling the budget must
+    /// not starve an inbound server connection: the reserve funds it with
+    /// a usable window, and an 8000-byte upload chunk arrives whole
+    /// (the Switch's limits; `--features switch-limits`).
+    #[cfg(any(target_os = "horizon", feature = "switch-limits"))]
+    #[test]
+    fn inbound_connection_funded_despite_outbound_budget() {
+        let (a_ip, b_ip) = (IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)));
+        let mut now = Instant::from_millis(0);
+        let (mut a, mut b) = (Netstack::new(now), Netstack::new(now));
+        a.set_addresses(&[a_ip]);
+        b.set_addresses(&[b_ip]);
+        // Outbound connects (unanswered, as to internet hosts via an exit
+        // node) until the budget refuses more.
+        let mut open = Vec::new();
+        while let Ok(s) = b.tcp_connect(SocketAddr::new("203.0.113.7".parse().unwrap(), 443 + open.len() as u16)) {
+            open.push(s);
+        }
+        assert!(b.buffer_usage() <= BUDGET - INBOUND_RESERVE, "reserve kept: {} used", b.buffer_usage());
+        // An inbound FTP-style data connection still gets funded.
+        let listener = b.tcp_listen(5000, 4).unwrap();
+        let client = a.tcp_connect(SocketAddr::new(b_ip, 5000)).unwrap();
+        exchange(&mut a, &mut b, &mut now, 200);
+        let (server, _) = b.tcp_accept(listener).expect("inbound connection accepted despite full outbound budget");
+        let window = match b.socks.get(&server) {
+            Some(Sock::Tcp(h)) => b.sockets.get::<tcp::Socket>(*h).recv_capacity(),
+            _ => panic!("server socket"),
+        };
+        assert!(window >= 8 << 10, "inbound window {window} is usable, not TCP_MIN");
+        // One APPE-sized chunk, then FIN: every byte must arrive.
+        let chunk = alloc::vec![0xa5u8; 8000];
+        assert_eq!(a.send(client, &chunk).unwrap(), chunk.len());
+        a.close(client);
+        exchange(&mut a, &mut b, &mut now, 500);
+        let (mut got, mut buf) = (0usize, [0u8; 4096]);
+        loop {
+            match b.recv(server, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    assert!(buf[..n].iter().all(|&x| x == 0xa5));
+                    got += n;
+                }
+                Err(e) => panic!("recv after {got} bytes: {e:?}"),
+            }
+        }
+        assert_eq!(got, chunk.len(), "whole chunk delivered");
     }
 
     #[test]
@@ -1504,6 +1656,11 @@ mod tests {
         assert_eq!(tcp_buffer_size(50 * k, 32 * k), 4 * k);
         assert_eq!(tcp_buffer_size(9 * k, 32 * k), 4 * k);
         assert_eq!(tcp_buffer_size(usize::MAX, 64 * k), 64 * k);
+        // Inbound: a quarter of what's free (reserve-only still gives 8 KB).
+        assert_eq!(inbound_buffer_size(320 * k, 32 * k), 32 * k);
+        assert_eq!(inbound_buffer_size(64 * k, 32 * k), 16 * k);
+        assert_eq!(inbound_buffer_size(32 * k, 32 * k), 8 * k);
+        assert_eq!(inbound_buffer_size(8 * k, 32 * k), 4 * k);
     }
 
     #[test]

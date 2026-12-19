@@ -158,11 +158,9 @@ namespace {
                     char sel[sizeof g_exit_sel];
                     std::snprintf(sel, sizeof sel, "%s", g_exit_sel);
                     u32 ok = 0;
-                    const u32 dummy = 0;
-                    Call([&] {
-                        return serviceDispatchInOut(&g_session, 7, dummy, ok, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In},
-                                                    .buffers = {{sel, std::strlen(sel)}});
-                    });
+                    TsnxCtlExitSel in = {};
+                    std::snprintf(in.selector, sizeof in.selector, "%s", sel);
+                    Call([&] { return serviceDispatchInOut(&g_session, 7, in, ok); });
                 }
                 const int paused = g_set_paused.exchange(-1);
                 if (g_open && paused >= 0) {
