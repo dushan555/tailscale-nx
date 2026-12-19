@@ -1308,7 +1308,7 @@ namespace ams {
             status::SetExitNodes(exit_nodes, tsnx_engine_exit_nodes(engine, exit_nodes, TSNX_CTL_MAX_EXIT_NODES));
             char exit_sel[64];
             if (status::TakeExitNodeRequest(exit_sel, sizeof exit_sel)) {
-                rt->SetExitNode(exit_sel);
+                rt->SetExitNodeLocked(exit_sel);  // tick runs under the engine lock
                 const bool saved = PersistExitNode(exit_sel);
                 Log("exit node: %s (config.ini %s)", exit_sel[0] ? exit_sel : "off", saved ? "updated" : "NOT updated");
             }

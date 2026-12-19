@@ -136,6 +136,8 @@ public:
     // Changes the exit node at runtime (empty = none) and refreshes the
     // capture layer's routes at once.
     void SetExitNode(const std::string &selector);
+    // Same, for callers already holding the engine lock (the loop's tick).
+    void SetExitNodeLocked(const std::string &selector);
 
     // Wakes all waiters (e.g. a socket was closed under them).
     void NotifyAll() { cv_.notify_all(); }

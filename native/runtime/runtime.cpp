@@ -152,14 +152,16 @@ std::unique_ptr<Runtime> Runtime::Adopt(TsnxEngine *engine, TsnxDriver *driver, 
     return rt;
 }
 
-void Runtime::SetExitNode(const std::string &selector) {
+void Runtime::SetExitNodeLocked(const std::string &selector) {
     cfg_.exit_node = selector;
-    With([&](TsnxEngine *e) {
-        tsnx_engine_set_exit_node(e, selector.empty() ? nullptr : selector.c_str());
-        TsnxPrefix routes[VSock::MaxRoutes];
-        const size_t n = tsnx_engine_routes(e, routes, VSock::MaxRoutes);
-        VSock::SetRoutes(routes, std::min(n, VSock::MaxRoutes));
-    });
+    tsnx_engine_set_exit_node(engine_, selector.empty() ? nullptr : selector.c_str());
+    TsnxPrefix routes[VSock::MaxRoutes];
+    const size_t n = tsnx_engine_routes(engine_, routes, VSock::MaxRoutes);
+    VSock::SetRoutes(routes, std::min(n, VSock::MaxRoutes));
+}
+
+void Runtime::SetExitNode(const std::string &selector) {
+    With([&](TsnxEngine *) { SetExitNodeLocked(selector); });
 }
 
 void Runtime::Run(const std::function<void(TsnxDriver *)> &on_tick, const std::function<void()> &after_tick) {
